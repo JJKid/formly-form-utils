@@ -9,6 +9,9 @@ import {
   FormCatalogSyncState,
 } from '../interfaces/form-catalog.interface';
 import { ConfigService } from './config.service';
+import { PublicCatalogAccessService } from './public-catalog-access.service';
+import { PublicRuntimeEndpointsService } from './public-runtime-endpoints.service';
+import { FormlyRuntimeLoggerService } from './formly-runtime-logger.service';
 
 interface CatalogDoc {
   _id: string;
@@ -34,6 +37,8 @@ interface FormRecord {
   projectId?: string;
   project_id?: string;
   publicUrl?: string;
+  sharedLinkEnabled?: boolean;
+  visibleInCatalog?: boolean;
   fields?: FormlyFieldConfig[];
   title?: string;
   description?: string;
@@ -71,17 +76,20 @@ export class FormCatalogService {
   constructor(
     private readonly http: HttpClient,
     private readonly configService: ConfigService,
+    private readonly publicCatalogAccessService: PublicCatalogAccessService,
+    private readonly endpointsService: PublicRuntimeEndpointsService,
+    private readonly logger: FormlyRuntimeLoggerService,
   ) {
     const pouchDBConfig = this.configService.getPouchDBConfig();
     if (pouchDBConfig?.localFormsCatalogStoreName) {
       this.localCatalogDbName = pouchDBConfig.localFormsCatalogStoreName;
     } else {
-      console.error('PouchDB local configuration not found for form catalog.');
+      this.logger.error('PouchDB local configuration not found for form catalog.', undefined, 'FormCatalog');
     }
 
     this.formsBaseUrl = this.configService.getApiBaseUrl();
     if (!this.formsBaseUrl) {
-      console.error('BFF/forms base URL is not configured for form catalog fetch.');
+      this.logger.error('BFF/forms base URL is not configured for form catalog fetch.', undefined, 'FormCatalog');
     }
   }
 
@@ -101,7 +109,7 @@ export class FormCatalogService {
       if (error?.status === 404) {
         return null;
       }
-      console.error('Form catalog getById failed:', error);
+      this.logger.error('Form catalog getById failed.', { error }, 'FormCatalog');
       return null;
     }
   }
@@ -125,7 +133,7 @@ export class FormCatalogService {
         .map((doc) => this.toCatalogItem(doc))
         .sort((a, b) => a.title.localeCompare(b.title));
     } catch (error) {
-      console.error('Form catalog listByProject failed:', error);
+      this.logger.error('Form catalog listByProject failed.', { error }, 'FormCatalog');
       return [];
     }
   }
@@ -163,42 +171,57 @@ export class FormCatalogService {
       throw new Error('Offline and no cached forms available.');
     }
 
-    const accessToken = `${options.accessToken ?? ''}`.trim();
-    const endpointPath = `${options.endpointPath ?? (accessToken ? this.configService.getPublicFormsPath() : this.configService.getPublicCatalogPath())}`.trim();
+    const publicFormAccessToken = `${options.publicFormAccessToken ?? ''}`.trim();
+    if (publicFormAccessToken && !options.formId) {
+      throw new Error('formId is required when publicFormAccessToken is provided.');
+    }
+
+    const publicEndpoints = options.endpointPath ? null : await this.endpointsService.getEndpoints();
+    const endpointPath = `${options.endpointPath ?? (publicFormAccessToken ? publicEndpoints!.getFormDefinition : publicEndpoints!.listPublishedForms)}`.trim();
     const normalizedPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
-    const endpoint = accessToken && options.formId
-      ? `${this.formsBaseUrl}${normalizedPath}/${encodeURIComponent(options.formId)}`
+    const endpoint = publicFormAccessToken && options.formId
+      ? `${this.formsBaseUrl}${this.interpolateFormIdPath(normalizedPath, options.formId)}`
       : `${this.formsBaseUrl}${normalizedPath}`;
     let params = new HttpParams();
-
-    if (accessToken) {
-      params = params.set('accessToken', accessToken);
-    }
 
     if (options.projectId) {
       params = params.set('projectId', options.projectId);
     }
 
-    const catalogAccessToken = this.configService.getCatalogAccessToken();
-    if (!accessToken && !catalogAccessToken) {
+    let catalogAccessToken = '';
+    if (!publicFormAccessToken) {
+      try {
+        catalogAccessToken = await this.publicCatalogAccessService.getCatalogAccessToken();
+      } catch (error) {
+        this.pushSyncState({
+          status: 'error',
+          lastSyncAt: this.syncStateSubject.value.lastSyncAt,
+          source: 'remote',
+          message: 'initialCatalogRefreshToken is not configured or is invalid.',
+        });
+        throw error;
+      }
+    }
+
+    if (!publicFormAccessToken && !catalogAccessToken) {
       this.pushSyncState({
         status: 'error',
         lastSyncAt: this.syncStateSubject.value.lastSyncAt,
         source: 'remote',
-        message: 'catalogAccessToken is not configured.',
+        message: 'initialCatalogRefreshToken is not configured.',
       });
-      throw new Error('catalogAccessToken is not configured.');
+      throw new Error('initialCatalogRefreshToken is not configured.');
     }
 
-    const headers = !accessToken && catalogAccessToken
-      ? { Authorization: `Bearer ${catalogAccessToken}` }
-      : undefined;
+    const headers = publicFormAccessToken
+      ? { Authorization: `Bearer ${publicFormAccessToken}` }
+      : { Authorization: `Bearer ${catalogAccessToken}` };
 
     this.pushSyncState({
       status: 'syncing',
       lastSyncAt: this.syncStateSubject.value.lastSyncAt,
       source: 'remote',
-      message: accessToken ? 'Fetching form from signed link.' : 'Fetching public catalog.',
+      message: publicFormAccessToken ? 'Fetching form with public access session.' : 'Fetching public catalog.',
     });
 
     try {
@@ -213,7 +236,7 @@ export class FormCatalogService {
         try {
           await this.upsertMany(items);
         } catch (cacheError) {
-          console.error('Form catalog cache upsert failed (non-blocking):', cacheError);
+          this.logger.warn('Form catalog cache upsert failed. Continuing without blocking fetch.', { cacheError }, 'FormCatalog');
         }
       }
 
@@ -281,7 +304,7 @@ export class FormCatalogService {
         try {
           await this.upsertMany(items);
         } catch (cacheError) {
-          console.error('Form catalog cache upsert failed (non-blocking):', cacheError);
+          this.logger.warn('Form catalog cache upsert failed. Continuing without blocking fetch.', { cacheError }, 'FormCatalog');
         }
       }
 
@@ -357,6 +380,8 @@ export class FormCatalogService {
     const projectId = this.resolveProjectId(record);
     const updatedAt = `${record.updatedAt ?? ''}`.trim() || new Date().toISOString();
     const publicUrl = `${record.publicUrl ?? ''}`.trim() || undefined;
+    const sharedLinkEnabled = record.sharedLinkEnabled === true;
+    const visibleInCatalog = record.visibleInCatalog !== false;
     const sourceHash = this.computeSourceHash({
       _id: id,
       title,
@@ -364,6 +389,8 @@ export class FormCatalogService {
       description,
       fields: formlyFields,
       publicUrl: publicUrl ?? '',
+      sharedLinkEnabled,
+      visibleInCatalog,
       __v: record.__v,
     });
 
@@ -376,6 +403,8 @@ export class FormCatalogService {
       updatedAt,
       sourceHash,
       publicUrl,
+      sharedLinkEnabled,
+      visibleInCatalog,
     };
   }
 
@@ -385,7 +414,7 @@ export class FormCatalogService {
 
   private pushSyncState(state: FormCatalogSyncState): void {
     this.syncStateSubject.next(state);
-    console.info('[formly-form-utils][catalog-sync]', state);
+    this.logger.debug('Catalog sync state changed.', state, 'FormCatalog');
   }
 
   private normalizeId(rawId: FormRecord['_id'] | FormRecord['id']): string {
@@ -553,7 +582,7 @@ export class FormCatalogService {
       await this.ensurePouchDB();
       return this.localPouchDB;
     } catch (error) {
-      console.error('Form catalog PouchDB initialization failed:', error);
+      this.logger.error('Form catalog PouchDB initialization failed.', { error }, 'FormCatalog');
       return null;
     }
   }
@@ -647,6 +676,12 @@ export class FormCatalogService {
 
   private shouldPersistToCache(options: FormCatalogRefreshOptions): boolean {
     return options.persistToCache === true;
+  }
+
+  private interpolateFormIdPath(pathTemplate: string, formId: string): string {
+    return pathTemplate.includes(':id')
+      ? pathTemplate.replace(':id', encodeURIComponent(formId))
+      : `${pathTemplate.replace(/\/+$/, '')}/${encodeURIComponent(formId)}`;
   }
 
   private async localCatalogDbExists(): Promise<boolean> {

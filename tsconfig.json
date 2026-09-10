@@ -6,7 +6,8 @@
       "pouchdb": ["src/typings/pouchdb.d.ts"]
     },
     "typeRoots": [
-      "src/typings"
+      "src/typings",
+      "node_modules/@types"
     ],
     "allowSyntheticDefaultImports": true,
     "esModuleInterop": true,

@@ -9,6 +9,8 @@ export interface FormCatalogItem {
   updatedAt: string;
   sourceHash: string;
   publicUrl?: string;
+  sharedLinkEnabled?: boolean;
+  visibleInCatalog?: boolean;
 }
 
 export interface FormCatalogSyncState {
@@ -19,7 +21,7 @@ export interface FormCatalogSyncState {
 }
 
 export interface FormCatalogRefreshOptions {
-  accessToken?: string;
+  publicFormAccessToken?: string;
   persistToCache?: boolean;
   projectId?: string;
   formId?: string;

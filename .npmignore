@@ -1,2 +1,7 @@
-src/
-node_modules/
+node_modules
+.angular
+coverage
+.tmp
+tmp
+*.tgz
+.DS_Store

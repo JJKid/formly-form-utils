@@ -3,6 +3,7 @@ import { FORMLY_AUTH_ADAPTER, FORMLY_RUNTIME_CONFIG } from '../tokens/formly-run
 import {
   FormlyAuthAdapter,
   FormlyBffConfig,
+  FormlyPublicRuntimeEndpoints,
   FormlyRuntimeConfig,
   PouchDBConfig,
 } from '../tokens/formly-runtime-config.interface';
@@ -46,22 +47,41 @@ export class ConfigService {
     return apiBaseUrl.replace(/\/+$/, '');
   }
 
-  getPublicCatalogPath(): string {
-    const path = `${this.runtimeConfig.bff?.publicCatalogPath ?? '/formly-form/public/catalog'}`.trim();
+  getPublicRuntimeManifestPath(): string {
+    const path = `${this.runtimeConfig.bff?.publicRuntimeManifestPath ?? '/formly-form/public/runtime-manifest'}`.trim();
     return path.startsWith('/') ? path : `/${path}`;
   }
 
-  getPublicFormsPath(): string {
-    const path = `${this.runtimeConfig.bff?.publicFormsPath ?? '/formly-form/public/forms'}`.trim();
-    return path.startsWith('/') ? path : `/${path}`;
+  getConfiguredPublicRuntimeEndpoints(): Partial<FormlyPublicRuntimeEndpoints> {
+    return this.runtimeConfig.bff?.publicRuntimeEndpoints ?? {};
   }
 
-  getPublicAnswersPath(): string {
-    const path = `${this.runtimeConfig.bff?.publicAnswersPath ?? '/formly-form/public/answers'}`.trim();
-    return path.startsWith('/') ? path : `/${path}`;
+  getCatalogRefreshToken(): string {
+    return `${this.runtimeConfig.bff?.initialCatalogRefreshToken ?? ''}`.trim();
   }
 
-  getCatalogAccessToken(): string {
-    return `${this.runtimeConfig.bff?.catalogAccessToken ?? ''}`.trim();
+  getConsumerAppId(): string {
+    return `${this.runtimeConfig.bff?.consumerAppId ?? ''}`.trim();
+  }
+
+  getPublicFormAccessSessionStorageMode(): 'memory' | 'session' {
+    const storageMode = this.runtimeConfig.bff?.publicFormAccessSessionStorage;
+    return storageMode === 'memory' ? 'memory' : 'session';
+  }
+
+  getPublicCatalogTokenStorageMode(): 'memory' | 'session' | 'local' {
+    const storageMode = this.runtimeConfig.bff?.publicCatalogTokenStorage;
+    if (storageMode === 'memory' || storageMode === 'session') {
+      return storageMode;
+    }
+    return 'local';
+  }
+
+  normalizeBffPath(value: string | undefined, key: keyof FormlyBffConfig | keyof FormlyPublicRuntimeEndpoints): string {
+    const path = `${value ?? ''}`.trim();
+    if (!path) {
+      throw new Error(`Formly BFF config is missing ${key}.`);
+    }
+    return path;
   }
 }

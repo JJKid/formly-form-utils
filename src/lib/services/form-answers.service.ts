@@ -2,6 +2,9 @@ import { Injectable } from '@angular/core';
 import { FormlyFieldConfig } from '@ngx-formly/core';
 import { BehaviorSubject } from 'rxjs';
 import { ConfigService } from './config.service';
+import { PublicRuntimeEndpointsService } from './public-runtime-endpoints.service';
+import { FormlyRuntimeLoggerService } from './formly-runtime-logger.service';
+import { PublicFormAccessService } from './public-form-access.service';
 
 export interface FormAnswersSyncState {
   status: 'idle' | 'syncing' | 'paused' | 'error';
@@ -21,7 +24,9 @@ interface PouchDBAllDocsResult {
 }
 
 interface StoredAnswerSyncMetadata {
-  accessToken?: string;
+  responseSubmissionToken?: string;
+  responseSubmissionExpiresAt?: string;
+  accessSource?: 'catalog' | 'shared-link';
   syncStatus: 'pending' | 'synced' | 'error';
   syncedAt?: string;
   storedId?: string;
@@ -80,10 +85,15 @@ export class FormAnswersService {
 
   readonly syncState$ = this.syncStateSubject.asObservable();
 
-  constructor(private readonly configService: ConfigService) {
+  constructor(
+    private readonly configService: ConfigService,
+    private readonly endpointsService: PublicRuntimeEndpointsService,
+    private readonly logger: FormlyRuntimeLoggerService,
+    private readonly publicFormAccess: PublicFormAccessService,
+  ) {
     this.bindConnectivityListeners();
     void this.ensurePouchDB().then(() => this.flushPendingAnswers()).catch((error) => {
-      console.error('Form answers storage initialization failed:', error);
+      this.logger.error('Form answers storage initialization failed.', { error }, 'FormAnswers');
       this.pushSyncState({
         status: 'error',
         message: 'Answer storage could not be initialized.',
@@ -91,11 +101,21 @@ export class FormAnswersService {
     });
   }
 
-  async addPublicFormAnswers(formFilename: string, formAnswers: unknown, options?: { accessToken?: string }): Promise<PublicAnswerSubmitResult> {
+  async addPublicFormAnswers(
+    formFilename: string,
+    formAnswers: unknown,
+    options?: {
+      responseSubmissionToken?: string;
+      responseSubmissionExpiresAt?: string;
+      accessSource?: 'catalog' | 'shared-link';
+    },
+  ): Promise<PublicAnswerSubmitResult> {
     return this.persistPublicFormAnswers({
       formFilename,
       formAnswers,
-      accessToken: options?.accessToken,
+      responseSubmissionToken: options?.responseSubmissionToken,
+      responseSubmissionExpiresAt: options?.responseSubmissionExpiresAt,
+      accessSource: options?.accessSource,
     });
   }
 
@@ -103,14 +123,20 @@ export class FormAnswersService {
     formIdentifier: string,
     payload: unknown,
     fields: FormlyFieldConfig[] = [],
-    options?: { accessToken?: string },
+    options?: {
+      responseSubmissionToken?: string;
+      responseSubmissionExpiresAt?: string;
+      accessSource?: 'catalog' | 'shared-link';
+    },
   ): Promise<PublicAnswerSubmitResult> {
     const normalizedPayload = this.normalizeFormlyPayload(payload, fields);
     return this.persistPublicFormAnswers({
       formId: formIdentifier,
       formFilename: formIdentifier,
       formAnswers: normalizedPayload,
-      accessToken: options?.accessToken,
+      responseSubmissionToken: options?.responseSubmissionToken,
+      responseSubmissionExpiresAt: options?.responseSubmissionExpiresAt,
+      accessSource: options?.accessSource,
     });
   }
 
@@ -138,7 +164,9 @@ export class FormAnswersService {
     formId?: string;
     formFilename: string;
     formAnswers: unknown;
-    accessToken?: string;
+    responseSubmissionToken?: string;
+    responseSubmissionExpiresAt?: string;
+    accessSource?: 'catalog' | 'shared-link';
   }): Promise<PublicAnswerSubmitResult> {
     const localPouchDB = await this.getLocalPouchDB();
     const document: StoredPublicFormAnswers = {
@@ -148,7 +176,9 @@ export class FormAnswersService {
       formFilename: input.formFilename,
       formAnswers: input.formAnswers,
       submittedAt: new Date().toISOString(),
-      accessToken: `${input.accessToken ?? ''}`.trim() || undefined,
+      responseSubmissionToken: `${input.responseSubmissionToken ?? ''}`.trim() || undefined,
+      responseSubmissionExpiresAt: `${input.responseSubmissionExpiresAt ?? ''}`.trim() || undefined,
+      accessSource: input.accessSource,
       syncStatus: 'pending',
     };
 
@@ -235,7 +265,8 @@ export class FormAnswersService {
       let syncedCount = 0;
 
       for (const group of groups) {
-        const response = await this.postPendingAnswers(bffBaseUrl, group);
+        const authorizedGroup = await this.ensureValidSubmissionAccess(localPouchDB, group);
+        const response = await this.postPendingAnswers(bffBaseUrl, authorizedGroup);
         const syncedLocalIds = new Map<string, string>();
         (response.items ?? []).forEach((item) => {
           if (item?.localId) {
@@ -243,12 +274,12 @@ export class FormAnswersService {
           }
         });
 
-        for (const doc of group) {
+        for (const doc of authorizedGroup) {
           const storedId = syncedLocalIds.get(doc._id) ?? null;
           await this.markDocumentSynced(localPouchDB, doc, storedId);
         }
 
-        syncedCount += group.length;
+        syncedCount += authorizedGroup.length;
       }
 
       this.pushSyncState({
@@ -256,7 +287,7 @@ export class FormAnswersService {
         message: `Synced ${syncedCount} answers with the BFF.`,
       });
     } catch (error: any) {
-      console.error('Public answer sync failed:', error);
+      this.logger.error('Public answer sync failed.', { error }, 'FormAnswers');
       for (const doc of pendingDocs) {
         await this.markDocumentError(localPouchDB, doc, error?.message ?? 'Unknown sync error');
       }
@@ -268,21 +299,21 @@ export class FormAnswersService {
   }
 
   /**
-   * Sends one batch of pending answers that share the same signed form token.
-   * The backend revalidates that token before persisting to CouchDB.
+   * Sends one batch of pending answers that share the same public access credential.
+   * The backend revalidates that credential before persisting to CouchDB.
    */
   private async postPendingAnswers(
     bffBaseUrl: string,
     pendingDocs: StoredPublicFormAnswers[],
   ): Promise<PublicAnswerSyncResponse> {
-    const accessToken = `${pendingDocs[0]?.accessToken ?? ''}`.trim();
-    const endpoint = `${bffBaseUrl}${this.configService.getPublicAnswersPath()}`;
-    if (!accessToken) {
-      throw new Error('Public answer sync requires accessToken.');
+    const responseSubmissionToken = `${pendingDocs[0]?.responseSubmissionToken ?? ''}`.trim();
+    const endpoints = await this.endpointsService.getEndpoints();
+    const endpoint = `${bffBaseUrl}${endpoints.submitFormAnswers}`;
+    if (!responseSubmissionToken) {
+      throw new Error('Public answer sync requires responseSubmissionToken.');
     }
 
     const body: Record<string, unknown> = {
-      accessToken,
       answers: pendingDocs.map((doc) => ({
         localId: doc._id,
         formId: doc.formId,
@@ -292,11 +323,11 @@ export class FormAnswersService {
       })),
     };
 
-
     const response = await this.fetchWithAuth(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        Authorization: `Bearer ${responseSubmissionToken}`,
       },
       body: JSON.stringify(body),
     });
@@ -312,6 +343,37 @@ export class FormAnswersService {
     }
 
     return response.json() as Promise<PublicAnswerSyncResponse>;
+  }
+
+  private async ensureValidSubmissionAccess(
+    localPouchDB: any,
+    pendingDocs: StoredPublicFormAnswers[],
+  ): Promise<StoredPublicFormAnswers[]> {
+    const first = pendingDocs[0];
+    const expiresAt = new Date(`${first?.responseSubmissionExpiresAt ?? ''}`).getTime();
+    if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
+      return pendingDocs;
+    }
+
+    if (first?.accessSource !== 'catalog' || !first.formId) {
+      throw new Error('The response submission permission expired. Open the shared link again to continue.');
+    }
+
+    const session = await this.publicFormAccess.openCatalogForm(first.formId);
+    const refreshedDocs: StoredPublicFormAnswers[] = [];
+    for (const doc of pendingDocs) {
+      const refreshed: StoredPublicFormAnswers = {
+        ...doc,
+        responseSubmissionToken: session.responseSubmissionToken,
+        responseSubmissionExpiresAt: session.responseSubmissionExpiresAt,
+        accessSource: session.accessSource,
+        syncStatus: 'pending',
+        lastError: undefined,
+      };
+      const result = await localPouchDB.put(refreshed);
+      refreshedDocs.push({ ...refreshed, _rev: result.rev });
+    }
+    return refreshedDocs;
   }
 
   private async ensurePouchDB(): Promise<void> {
@@ -427,14 +489,16 @@ export class FormAnswersService {
       lastEventAt: new Date().toISOString(),
     };
     this.syncStateSubject.next(nextState);
-    console.info('[formly-form-utils][answers-sync]', nextState);
+    this.logger.debug('Answer sync state changed.', nextState, 'FormAnswers');
   }
 
   private groupPendingDocuments(pendingDocs: StoredPublicFormAnswers[]): StoredPublicFormAnswers[][] {
     const grouped = new Map<string, StoredPublicFormAnswers[]>();
 
     for (const doc of pendingDocs) {
-      const key = doc.accessToken ? `token:${doc.accessToken}` : 'token:missing';
+      const key = doc.responseSubmissionToken
+        ? `response-submission:${doc.responseSubmissionToken}`
+        : 'token:missing';
       const bucket = grouped.get(key) ?? [];
       bucket.push(doc);
       grouped.set(key, bucket);

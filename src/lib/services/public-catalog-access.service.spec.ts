@@ -6,7 +6,7 @@ import { PublicCatalogAccessService, PublicCatalogAccessStatus } from './public-
 import { PublicRuntimeEndpointsService } from './public-runtime-endpoints.service';
 
 describe('PublicCatalogAccessService', () => {
-  const storageKey = 'formly.publicCatalog.consumer-app.refreshToken';
+  const storageKey = `formly.publicCatalog.${encodeURIComponent(JSON.stringify(['https://bff.test', 'consumer-app']))}.refreshToken`;
   let service: PublicCatalogAccessService;
   let httpMock: HttpTestingController;
   let configService: jasmine.SpyObj<ConfigService>;
@@ -15,12 +15,12 @@ describe('PublicCatalogAccessService', () => {
   beforeEach(() => {
     configService = jasmine.createSpyObj<ConfigService>('ConfigService', [
       'getApiBaseUrl',
-      'getCatalogRefreshToken',
+      'getCatalogBootstrapToken',
       'getPublicCatalogTokenStorageMode',
       'getConsumerAppId',
     ]);
     configService.getApiBaseUrl.and.returnValue('https://bff.test');
-    configService.getCatalogRefreshToken.and.returnValue('configured-refresh-token');
+    configService.getCatalogBootstrapToken.and.returnValue('configured-bootstrap-token');
     configService.getPublicCatalogTokenStorageMode.and.returnValue('local');
     configService.getConsumerAppId.and.returnValue('consumer-app');
 
@@ -79,27 +79,27 @@ describe('PublicCatalogAccessService', () => {
         consumerAppId: 'consumer-app',
         catalogAccessToken: readToken,
         catalogAccessTokenExpiresAt: futureDate(60),
-        initialCatalogRefreshToken: refreshToken,
-        initialCatalogRefreshTokenExpiresAt: futureDate(24 * 60),
+        catalogRefreshToken: refreshToken,
+        catalogRefreshTokenExpiresAt: futureDate(24 * 60),
         refreshExpiresSoon: false,
         daysUntilRefreshExpiration: 30,
       },
     });
   }
 
-  it('renews catalog access with the configured initialCatalogRefreshToken and stores the rotated token', async () => {
+  it('renews catalog access with the configured catalogBootstrapToken and stores the rotated token', async () => {
     const tokenPromise = service.getCatalogAccessToken();
 
     await waitForAsyncRequestSetup();
     const request = httpMock.expectOne('https://bff.test/public/apps/consumer-app/catalog/renew');
-    expect(request.request.body).toEqual({ initialCatalogRefreshToken: 'configured-refresh-token' });
+    expect(request.request.body).toEqual({ catalogBootstrapToken: 'configured-bootstrap-token' });
     request.flush({
       catalogAccess: {
         consumerAppId: 'consumer-app',
         catalogAccessToken: 'catalog-access-token',
         catalogAccessTokenExpiresAt: futureDate(60),
-        initialCatalogRefreshToken: 'rotated-refresh-token',
-        initialCatalogRefreshTokenExpiresAt: futureDate(24 * 60),
+        catalogRefreshToken: 'rotated-refresh-token',
+        catalogRefreshTokenExpiresAt: futureDate(24 * 60),
         refreshExpiresSoon: false,
         daysUntilRefreshExpiration: 30,
       },
@@ -126,7 +126,7 @@ describe('PublicCatalogAccessService', () => {
     httpMock.expectNone('https://bff.test/public/apps/consumer-app/catalog/renew');
   });
 
-  it('uses a stored initialCatalogRefreshToken when requesting a new catalogAccessToken', async () => {
+  it('uses a stored catalogRefreshToken when requesting a new catalogAccessToken', async () => {
     window.localStorage.setItem(storageKey, JSON.stringify({
       token: 'stored-refresh-token',
       expiresAt: futureDate(24 * 60),
@@ -136,14 +136,14 @@ describe('PublicCatalogAccessService', () => {
 
     await waitForAsyncRequestSetup();
     const request = httpMock.expectOne('https://bff.test/public/apps/consumer-app/catalog/renew');
-    expect(request.request.body).toEqual({ initialCatalogRefreshToken: 'stored-refresh-token' });
+    expect(request.request.body).toEqual({ catalogRefreshToken: 'stored-refresh-token' });
     request.flush({
       catalogAccess: {
         consumerAppId: 'consumer-app',
         catalogAccessToken: 'access-token-from-stored-refresh',
         catalogAccessTokenExpiresAt: futureDate(60),
-        initialCatalogRefreshToken: 'rotated-from-stored-refresh',
-        initialCatalogRefreshTokenExpiresAt: futureDate(24 * 60),
+        catalogRefreshToken: 'rotated-from-stored-refresh',
+        catalogRefreshTokenExpiresAt: futureDate(24 * 60),
         refreshExpiresSoon: true,
         daysUntilRefreshExpiration: 2,
       },
@@ -160,6 +160,25 @@ describe('PublicCatalogAccessService', () => {
     }));
   });
 
+  it('starts a new chain with the configured bootstrap after a stored rotating token is rejected', async () => {
+    window.localStorage.setItem(storageKey, JSON.stringify({ token: 'used-refresh-token', expiresAt: futureDate(60) }));
+    const tokenPromise = service.getCatalogAccessToken();
+    await waitForAsyncRequestSetup();
+    const renewal = httpMock.expectOne('https://bff.test/public/apps/consumer-app/catalog/renew');
+    expect(renewal.request.body).toEqual({ catalogRefreshToken: 'used-refresh-token' });
+    renewal.flush({ message: 'already used' }, { status: 403, statusText: 'Forbidden' });
+    await waitForAsyncRequestSetup();
+    const bootstrap = httpMock.expectOne('https://bff.test/public/apps/consumer-app/catalog/renew');
+    expect(bootstrap.request.body).toEqual({ catalogBootstrapToken: 'configured-bootstrap-token' });
+    bootstrap.flush({ catalogAccess: {
+      consumerAppId: 'consumer-app', catalogAccessToken: 'new-access-token',
+      catalogAccessTokenExpiresAt: futureDate(60), catalogRefreshToken: 'new-chain-refresh-token',
+      catalogRefreshTokenExpiresAt: futureDate(1440), refreshExpiresSoon: false, daysUntilRefreshExpiration: 1,
+    } });
+    await expectAsync(tokenPromise).toBeResolvedTo('new-access-token');
+    expect(JSON.parse(window.localStorage.getItem(storageKey) ?? '{}').token).toBe('new-chain-refresh-token');
+  });
+
   it('marks catalog access invalid when the backend rejects refresh', async () => {
     const tokenPromise = service.getCatalogAccessToken();
     await waitForAsyncRequestSetup();
@@ -171,5 +190,65 @@ describe('PublicCatalogAccessService', () => {
       state: 'invalid',
       consumerAppId: 'consumer-app',
     }));
+  });
+
+  it('treats absent, malformed and expired dates as expired instead of indefinite access', () => {
+    for (const value of [undefined, null, '', 'invalid-date', '2000-01-01T00:00:00Z']) {
+      expect((service as any).isExpired(value)).toBeTrue();
+    }
+    expect((service as any).isExpired(futureDate(60))).toBeFalse();
+  });
+
+  it('rejects renewal responses with invalid expiration or a different consumer', async () => {
+    for (const invalid of [
+      { catalogAccessTokenExpiresAt: 'invalid-date' },
+      { catalogRefreshTokenExpiresAt: undefined },
+      { consumerAppId: 'other-consumer' },
+    ]) {
+      const request = service.getCatalogAccessToken();
+      await waitForAsyncRequestSetup();
+      httpMock.expectOne('https://bff.test/public/apps/consumer-app/catalog/renew').flush({ catalogAccess: {
+        consumerAppId: 'consumer-app', catalogAccessToken: 'access', catalogRefreshToken: 'refresh',
+        catalogAccessTokenExpiresAt: futureDate(60), catalogRefreshTokenExpiresAt: futureDate(1440), ...invalid,
+      } });
+      await expectAsync(request).toBeRejectedWithError(/invalid tokens, expiration dates or consumer context/);
+      expect(window.localStorage.getItem(storageKey)).toBeNull();
+    }
+  });
+
+  it('does not reuse a stored token with an invalid expiry', async () => {
+    window.localStorage.setItem(storageKey, JSON.stringify({ token: 'old-token', expiresAt: 'invalid-date' }));
+    const request = service.getCatalogAccessToken();
+    await waitForAsyncRequestSetup();
+    const renewal = httpMock.expectOne('https://bff.test/public/apps/consumer-app/catalog/renew');
+    expect(renewal.request.body).toEqual({ catalogBootstrapToken: 'configured-bootstrap-token' });
+    renewal.flush({}, { status: 503, statusText: 'Unavailable' });
+    await expectAsync(request).toBeRejected();
+    expect(window.localStorage.getItem(storageKey)).toBeNull();
+  });
+
+  it('partitions persisted refresh tokens by API and resets the memory cache when context changes', async () => {
+    const first = service.getCatalogAccessToken();
+    await flushCatalogAccess('first-access', 'first-refresh');
+    await first;
+    configService.getApiBaseUrl.and.returnValue('https://other.test');
+    const second = service.getCatalogAccessToken();
+    await waitForAsyncRequestSetup();
+    const renewal = httpMock.expectOne('https://other.test/public/apps/consumer-app/catalog/renew');
+    expect(renewal.request.body).toEqual({ catalogBootstrapToken: 'configured-bootstrap-token' });
+    renewal.flush({}, { status: 403, statusText: 'Forbidden' });
+    await expectAsync(second).toBeRejected();
+    expect(JSON.parse(window.localStorage.getItem(storageKey)!).token).toBe('first-refresh');
+    window.localStorage.removeItem(storageKey);
+  });
+
+  it('does not install a late renewal response into a different runtime context', async () => {
+    const first = service.getCatalogAccessToken();
+    await waitForAsyncRequestSetup();
+    const request = httpMock.expectOne('https://bff.test/public/apps/consumer-app/catalog/renew');
+    configService.getConsumerAppId.and.returnValue('other-consumer');
+    request.flush({ catalogAccess: { consumerAppId: 'consumer-app', catalogAccessToken: 'old-access', catalogRefreshToken: 'old-refresh', catalogAccessTokenExpiresAt: futureDate(60), catalogRefreshTokenExpiresAt: futureDate(1440) } });
+    await expectAsync(first).toBeRejectedWithError(/runtime context changed/);
+    expect((service as any).catalogAccessToken).toBeNull();
   });
 });

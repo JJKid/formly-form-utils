@@ -17,7 +17,7 @@ FormlyUtilsModule.forRoot({
   bff: {
     apiBaseUrl: 'http://localhost:3000',
     consumerAppId: 'buzonPuma',
-    initialCatalogRefreshToken: 'replace-with-issued-catalog-refresh-token',
+    catalogBootstrapToken: 'replace-with-issued-catalog-bootstrap-token',
     publicCatalogTokenStorage: 'local',
     publicFormAccessSessionStorage: 'session',
   },
@@ -27,6 +27,8 @@ FormlyUtilsModule.forRoot({
   },
 })
 ```
+
+La primera renovación envía `{ catalogBootstrapToken }`. El servidor entrega un `catalogAccessToken` breve y un `catalogRefreshToken` rotatorio. La biblioteca guarda el segundo; las siguientes renovaciones envían `{ catalogRefreshToken }` y guardan su reemplazo. El valor inicial de la configuración no se modifica. No se envían ambos campos juntos ni se usa el token de catálogo para editar o enviar respuestas.
 
 ## Manifiesto
 

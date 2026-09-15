@@ -2,7 +2,7 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "outDir": "../../dist/out-tsc/lib",
-    "target": "es2015",
+    "target": "es2022",
     "declaration": true,
     "inlineSources": true,
     "allowSyntheticDefaultImports": true,
@@ -14,6 +14,6 @@
     "**/*.spec.ts"
   ],
   "angularCompilerOptions": {
-    "compilationMode": "full"
+    "compilationMode": "partial"
   }
 }

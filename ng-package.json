@@ -3,5 +3,6 @@
   "dest": "dist/formly-form-utils",
   "lib": {
     "entryFile": "src/lib/public-api.ts"
-  }
+  },
+  "assets": ["README.es.md"]
 }

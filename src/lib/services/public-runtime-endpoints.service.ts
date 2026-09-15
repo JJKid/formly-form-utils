@@ -6,12 +6,14 @@ import {
   FormlyPublicRuntimeManifest,
 } from '../tokens/formly-runtime-config.interface';
 import { ConfigService } from './config.service';
+import { getPublicRuntimeContext } from './public-runtime-context';
 
 @Injectable({
   providedIn: 'root',
 })
 export class PublicRuntimeEndpointsService {
   private endpointsPromise?: Promise<FormlyPublicRuntimeEndpoints>;
+  private endpointContext = '';
 
   constructor(
     private readonly http: HttpClient,
@@ -19,7 +21,21 @@ export class PublicRuntimeEndpointsService {
   ) {}
 
   async getEndpoints(): Promise<FormlyPublicRuntimeEndpoints> {
-    this.endpointsPromise ??= this.loadEndpoints();
+    const context = JSON.stringify([getPublicRuntimeContext(this.configService), this.configService.getPublicRuntimeManifestPath(), this.configService.getConfiguredPublicRuntimeEndpoints()]);
+    if (this.endpointContext !== context) {
+      this.endpointsPromise = undefined;
+      this.endpointContext = context;
+    }
+    if (!this.endpointsPromise) {
+      const pending = this.loadEndpoints().then((result) => {
+        if (this.endpointContext !== context) throw new Error('Public runtime context changed while loading endpoints.');
+        return result;
+      }).catch((error) => {
+        if (this.endpointsPromise === pending) this.endpointsPromise = undefined;
+        throw error;
+      });
+      this.endpointsPromise = pending;
+    }
     return this.endpointsPromise;
   }
 

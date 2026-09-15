@@ -56,8 +56,8 @@ export class ConfigService {
     return this.runtimeConfig.bff?.publicRuntimeEndpoints ?? {};
   }
 
-  getCatalogRefreshToken(): string {
-    return `${this.runtimeConfig.bff?.initialCatalogRefreshToken ?? ''}`.trim();
+  getCatalogBootstrapToken(): string {
+    return `${this.runtimeConfig.bff?.catalogBootstrapToken ?? ''}`.trim();
   }
 
   getConsumerAppId(): string {

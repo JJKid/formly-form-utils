@@ -2,6 +2,7 @@ import { HttpClient, HttpParams } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { FormlyFieldConfig } from '@ngx-formly/core';
 import { BehaviorSubject, firstValueFrom } from 'rxjs';
+import type PouchDB from 'pouchdb';
 import {
   FormCatalogItem,
   FormCatalogRefreshOptions,
@@ -12,6 +13,9 @@ import { ConfigService } from './config.service';
 import { PublicCatalogAccessService } from './public-catalog-access.service';
 import { PublicRuntimeEndpointsService } from './public-runtime-endpoints.service';
 import { FormlyRuntimeLoggerService } from './formly-runtime-logger.service';
+import { PublicFormAccessService } from './public-form-access.service';
+import { PublicFormAccessSession, PublicFormDefinition, PublicFormDefinitionAccess } from '../interfaces/public-form-access.interface';
+import { getPublicRuntimeContext, publicRuntimeContextKey } from './public-runtime-context';
 
 interface CatalogDoc {
   _id: string;
@@ -24,7 +28,19 @@ interface CatalogDoc {
   formlyFields: FormlyFieldConfig[];
   updatedAt: string;
   sourceHash: string;
+  publicUrl?: string;
+  sharedLinkEnabled?: boolean;
+  visibleInCatalog?: boolean;
 }
+
+interface FormDefinitionDoc {
+  _id: string;
+  _rev?: string;
+  type: 'public-form-definition';
+  definition: PublicFormDefinition;
+}
+
+type CatalogDocument = CatalogDoc | FormDefinitionDoc;
 
 interface FormObjectId {
   $oid?: string;
@@ -61,10 +77,11 @@ interface FormsResponse {
   providedIn: 'root',
 })
 export class FormCatalogService {
-  private localPouchDB: any | null = null;
+  private localPouchDB: PouchDB.Database<CatalogDocument> | null = null;
   private localCatalogDbName: string | null = null;
   private formsBaseUrl: string | null = null;
   private initPromise: Promise<void> | null = null;
+  private readonly runtimeContextKey: string;
   private readonly syncStateSubject = new BehaviorSubject<FormCatalogSyncState>({
     status: 'idle',
     lastSyncAt: null,
@@ -79,10 +96,12 @@ export class FormCatalogService {
     private readonly publicCatalogAccessService: PublicCatalogAccessService,
     private readonly endpointsService: PublicRuntimeEndpointsService,
     private readonly logger: FormlyRuntimeLoggerService,
+    private readonly publicFormAccess: PublicFormAccessService,
   ) {
+    this.runtimeContextKey = publicRuntimeContextKey(getPublicRuntimeContext(this.configService));
     const pouchDBConfig = this.configService.getPouchDBConfig();
     if (pouchDBConfig?.localFormsCatalogStoreName) {
-      this.localCatalogDbName = pouchDBConfig.localFormsCatalogStoreName;
+      this.localCatalogDbName = `${pouchDBConfig.localFormsCatalogStoreName}:${this.runtimeContextKey}`;
     } else {
       this.logger.error('PouchDB local configuration not found for form catalog.', undefined, 'FormCatalog');
     }
@@ -104,13 +123,16 @@ export class FormCatalogService {
 
     try {
       const doc = await this.withPouchRetry((localPouchDB) => localPouchDB.get(this.buildDocId(id)));
-      return this.toCatalogItem(doc as CatalogDoc);
+      if (doc.type !== 'questionnaire') throw new Error('The stored record is not a catalog entry.');
+      return this.toCatalogItem(doc);
     } catch (error: any) {
       if (error?.status === 404) {
         return null;
       }
       this.logger.error('Form catalog getById failed.', { error }, 'FormCatalog');
-      return null;
+      this.pushSyncState({ status: 'error', lastSyncAt: this.syncStateSubject.value.lastSyncAt,
+        source: 'cache', message: 'The stored catalog entry could not be read.' });
+      throw error;
     }
   }
 
@@ -120,10 +142,12 @@ export class FormCatalogService {
     }
 
     try {
-      const result = await this.withPouchRetry<any>((localPouchDB) => localPouchDB.allDocs({ include_docs: true }));
-      const docs = (result?.rows ?? [])
-        .map((row: any) => row?.doc as CatalogDoc | undefined)
-        .filter((doc): doc is CatalogDoc => !!doc && doc.type === 'questionnaire');
+      const result = await this.withPouchRetry(
+        (localPouchDB) => localPouchDB.allDocs({ include_docs: true }),
+      );
+      const docs = result.rows
+        .map((row) => row.doc)
+        .filter((doc): doc is PouchDB.Core.ExistingDocument<CatalogDoc> => !!doc && doc.type === 'questionnaire');
 
       const filtered = projectId
         ? docs.filter((doc) => this.normalizeComparable(doc.projectId) === this.normalizeComparable(projectId))
@@ -134,7 +158,9 @@ export class FormCatalogService {
         .sort((a, b) => a.title.localeCompare(b.title));
     } catch (error) {
       this.logger.error('Form catalog listByProject failed.', { error }, 'FormCatalog');
-      return [];
+      this.pushSyncState({ status: 'error', lastSyncAt: this.syncStateSubject.value.lastSyncAt,
+        source: 'cache', message: 'The stored catalog could not be read.' });
+      throw error;
     }
   }
 
@@ -146,6 +172,7 @@ export class FormCatalogService {
   }
 
   async fetchCatalogFromApi(options: FormCatalogRefreshOptions): Promise<FormCatalogItem[]> {
+    this.assertRuntimeContext();
     if (!this.formsBaseUrl) {
       throw new Error('BFF/forms base URL is not configured.');
     }
@@ -177,6 +204,7 @@ export class FormCatalogService {
     }
 
     const publicEndpoints = options.endpointPath ? null : await this.endpointsService.getEndpoints();
+    this.assertRuntimeContext();
     const endpointPath = `${options.endpointPath ?? (publicFormAccessToken ? publicEndpoints!.getFormDefinition : publicEndpoints!.listPublishedForms)}`.trim();
     const normalizedPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
     const endpoint = publicFormAccessToken && options.formId
@@ -197,7 +225,7 @@ export class FormCatalogService {
           status: 'error',
           lastSyncAt: this.syncStateSubject.value.lastSyncAt,
           source: 'remote',
-          message: 'initialCatalogRefreshToken is not configured or is invalid.',
+          message: 'catalogBootstrapToken is not configured or is invalid.',
         });
         throw error;
       }
@@ -208,11 +236,14 @@ export class FormCatalogService {
         status: 'error',
         lastSyncAt: this.syncStateSubject.value.lastSyncAt,
         source: 'remote',
-        message: 'initialCatalogRefreshToken is not configured.',
+        message: 'catalogBootstrapToken is not configured.',
       });
-      throw new Error('initialCatalogRefreshToken is not configured.');
+      throw new Error('catalogBootstrapToken is not configured.');
     }
 
+    // Configuration can change while the manifest or permission is loading.
+    // Never send the new destination's credential to this instance's old URL.
+    this.assertRuntimeContext();
     const headers = publicFormAccessToken
       ? { Authorization: `Bearer ${publicFormAccessToken}` }
       : { Authorization: `Bearer ${catalogAccessToken}` };
@@ -226,6 +257,7 @@ export class FormCatalogService {
 
     try {
       const response = await firstValueFrom(this.http.get<FormsResponse>(endpoint, { params, headers }));
+      this.assertRuntimeContext();
       const items = this.extractRecords(response)
         .map((record) => this.mapFormRecord(record))
         .filter((item): item is FormCatalogItem => !!item)
@@ -234,12 +266,13 @@ export class FormCatalogService {
 
       if (this.shouldPersistToCache(options)) {
         try {
-          await this.upsertMany(items);
+          await this.upsertMany(items, options);
         } catch (cacheError) {
           this.logger.warn('Form catalog cache upsert failed. Continuing without blocking fetch.', { cacheError }, 'FormCatalog');
         }
       }
 
+      this.assertRuntimeContext();
       const nowIso = new Date().toISOString();
       this.pushSyncState({
         status: 'ready',
@@ -249,6 +282,14 @@ export class FormCatalogService {
       });
       return items;
     } catch (error: any) {
+      // A rejected permission is not a network outage. Never disguise it with
+      // previously downloaded catalog entries.
+      this.assertRuntimeContext();
+      if (error?.status === 401 || error?.status === 403) {
+        this.pushSyncState({ status: 'error', lastSyncAt: this.syncStateSubject.value.lastSyncAt,
+          source: 'remote', message: 'The server rejected permission to read this catalog.' });
+        throw error;
+      }
       const cachedItems = await this.listFromCache(options);
       if (cachedItems.length > 0) {
         this.pushSyncState({
@@ -271,11 +312,100 @@ export class FormCatalogService {
   }
 
   async downloadCatalogForOffline(options: FormCatalogRefreshOptions): Promise<number> {
+    this.assertRuntimeContext();
+    if (this.resolveSourceMode(options) !== 'local' && !this.isBrowserOnline()) {
+      throw new Error('Connect to the network before downloading forms and their reading permissions.');
+    }
     const items = await this.fetchCatalog({
       ...options,
       persistToCache: true,
     });
+    if (this.resolveSourceMode(options) !== 'local') {
+      this.pushSyncState({ status: 'syncing', lastSyncAt: this.syncStateSubject.value.lastSyncAt,
+        source: 'remote', message: 'Downloading executable forms with their reading permissions.' });
+      try {
+        for (const item of items) {
+          this.assertRuntimeContext();
+          const session = await this.publicFormAccess.resumeFormAccess(item.id);
+          this.assertRuntimeContext();
+          const definition = await this.publicFormAccess.fetchFormDefinition(item.id, session.formReadToken);
+          this.assertRuntimeContext();
+          this.assertDefinitionVersion(definition, session);
+          await this.cacheFormDefinition(definition);
+        }
+      } catch (error) {
+        this.pushSyncState({ status: 'error', lastSyncAt: this.syncStateSubject.value.lastSyncAt,
+          source: 'remote', message: 'Some forms could not be downloaded. Previously completed downloads remain available while their reading permissions are valid.' });
+        throw error;
+      }
+    }
+    this.assertRuntimeContext();
+    this.pushSyncState({ status: 'ready', lastSyncAt: new Date().toISOString(), source: 'cache',
+      message: `Downloaded ${items.length} executable forms. Offline access lasts only while the reading permission is valid in this browser session.` });
     return items.length;
+  }
+
+  /** Cached definitions are not credentials: a current reading permission is always required. */
+  async loadFormDefinition(formId: string, entryCode?: string): Promise<PublicFormDefinition> {
+    return (await this.loadFormDefinitionWithAccess(formId, entryCode)).definition;
+  }
+
+  /** Return the exact permission used to read the fields, even if another opening replaces the cache. */
+  async loadFormDefinitionWithAccess(formId: string, entryCode?: string): Promise<PublicFormDefinitionAccess> {
+    this.assertRuntimeContext();
+    const session = await this.publicFormAccess.resumeFormAccess(formId, entryCode);
+    this.assertRuntimeContext();
+    if (!this.isBrowserOnline()) {
+      let definition: PublicFormDefinition;
+      try {
+        const cached = await this.withPouchRetry(
+          (database) => database.get(this.definitionDocId(formId)),
+        );
+        if (cached.type !== 'public-form-definition' || cached.definition?.formId !== formId || !Array.isArray(cached.definition.formlyFields)) {
+          throw new Error('Invalid cached definition.');
+        }
+        definition = cached.definition;
+      } catch {
+        throw new Error('This form has not been downloaded. Connect to the network and download it before opening it offline.');
+      }
+      this.assertRuntimeContext();
+      this.assertDefinitionVersion(definition, session);
+      return { definition, accessSession: session };
+    }
+    const definition = await this.publicFormAccess.fetchFormDefinition(formId, session.formReadToken);
+    this.assertRuntimeContext();
+    this.assertDefinitionVersion(definition, session);
+    try {
+      await this.cacheFormDefinition(definition);
+    } catch (error) {
+      this.logger.warn('The form was loaded but its offline copy could not be stored.', { formId, error }, 'FormCatalog');
+    }
+    this.assertRuntimeContext();
+    return { definition, accessSession: session };
+  }
+
+  private assertDefinitionVersion(definition: PublicFormDefinition, session: PublicFormAccessSession): void {
+    if (definition.formId !== session.formId || !session.publicationVersionId
+      || definition.publicationVersionId !== session.publicationVersionId) {
+      throw new Error('The form definition does not match the permission\'s publication version. Connect and reopen this form before starting a new capture; existing answers were not changed.');
+    }
+  }
+
+  private definitionDocId(formId: string): string {
+    return `form-definition:${encodeURIComponent(this.formsBaseUrl ?? '')}:${encodeURIComponent(this.configService.getConsumerAppId())}:${encodeURIComponent(formId)}`;
+  }
+
+  private async cacheFormDefinition(definition: PublicFormDefinition): Promise<void> {
+    await this.withPouchRetry(async (database) => {
+      const _id = this.definitionDocId(definition.formId);
+      let _rev: string | undefined;
+      try {
+        _rev = (await database.get(_id))._rev;
+      } catch (error: any) {
+        if (error?.status !== 404) throw error;
+      }
+      await database.put({ _id, ...(_rev ? { _rev } : {}), type: 'public-form-definition', definition });
+    });
   }
 
   private async fetchCatalogFromLocal(options: FormCatalogRefreshOptions): Promise<FormCatalogItem[]> {
@@ -516,8 +646,8 @@ export class FormCatalogService {
     return name || undefined;
   }
 
-  private async upsertMany(items: FormCatalogItem[]): Promise<void> {
-    if (!items.length) {
+  private async upsertMany(items: FormCatalogItem[], replaceScope?: FormCatalogRefreshOptions): Promise<void> {
+    if (!items.length && !replaceScope) {
       return;
     }
 
@@ -542,7 +672,24 @@ export class FormCatalogService {
           });
         }
       }
-      await localPouchDB.bulkDocs(docs);
+      // A successful remote listing is a snapshot of the requested scope.
+      // Keep other projects and executable offline definitions untouched.
+      if (replaceScope) {
+        const retainedIds = new Set(docs.map(doc => doc._id));
+        const existing = await localPouchDB.allDocs({ include_docs: true });
+        for (const { doc } of existing.rows) {
+          if (doc?.type === 'questionnaire' && !retainedIds.has(doc._id)
+            && this.matchesProjectFilter(doc.projectId, replaceScope.projectId)
+            && this.matchesFormIdFilter(doc.formId, replaceScope.formId)) {
+            docs.push({ ...doc, _deleted: true } as CatalogDoc & { _deleted: true });
+          }
+        }
+      }
+      if (!docs.length) return;
+      const results = await localPouchDB.bulkDocs(docs);
+      if (results.some((result) => 'error' in result && result.error)) {
+        throw new Error('Some catalog records could not be stored locally.');
+      }
     });
   }
 
@@ -560,6 +707,7 @@ export class FormCatalogService {
   }
 
   private async ensurePouchDB(): Promise<void> {
+    this.assertRuntimeContext();
     if (this.localPouchDB) {
       return;
     }
@@ -569,15 +717,14 @@ export class FormCatalogService {
 
     if (!this.initPromise) {
       this.initPromise = (async () => {
-        const module = await import('pouchdb');
-        const PouchDBConstructor = (module as any).default ?? module;
-        this.localPouchDB = new PouchDBConstructor(this.localCatalogDbName);
-      })();
+        const { default: PouchDBConstructor } = await import('pouchdb');
+        this.localPouchDB = new PouchDBConstructor<CatalogDocument>(this.localCatalogDbName!);
+      })().finally(() => { this.initPromise = null; });
     }
     await this.initPromise;
   }
 
-  private async getLocalPouchDB(): Promise<any | null> {
+  private async getLocalPouchDB(): Promise<PouchDB.Database<CatalogDocument> | null> {
     try {
       await this.ensurePouchDB();
       return this.localPouchDB;
@@ -587,7 +734,7 @@ export class FormCatalogService {
     }
   }
 
-  private async withPouchRetry<T>(operation: (localPouchDB: any) => Promise<T>): Promise<T> {
+  private async withPouchRetry<T>(operation: (localPouchDB: PouchDB.Database<CatalogDocument>) => Promise<T>): Promise<T> {
     const localPouchDB = await this.getLocalPouchDB();
     if (!localPouchDB) {
       throw new Error('PouchDB not initialized.');
@@ -645,6 +792,9 @@ export class FormCatalogService {
       formlyFields: item.formlyFields ?? [],
       updatedAt: item.updatedAt,
       sourceHash: item.sourceHash,
+      publicUrl: item.publicUrl,
+      sharedLinkEnabled: item.sharedLinkEnabled,
+      visibleInCatalog: item.visibleInCatalog,
     };
   }
 
@@ -657,6 +807,9 @@ export class FormCatalogService {
       formlyFields: this.sanitizeFormlyFields(Array.isArray(doc.formlyFields) ? doc.formlyFields : []),
       updatedAt: doc.updatedAt,
       sourceHash: doc.sourceHash,
+      publicUrl: doc.publicUrl,
+      sharedLinkEnabled: doc.sharedLinkEnabled,
+      visibleInCatalog: doc.visibleInCatalog,
     };
   }
 
@@ -685,21 +838,22 @@ export class FormCatalogService {
   }
 
   private async localCatalogDbExists(): Promise<boolean> {
+    this.assertRuntimeContext();
     if (this.localPouchDB) {
       return true;
     }
     if (!this.localCatalogDbName) {
       return false;
     }
-    if (typeof indexedDB === 'undefined' || typeof (indexedDB as any).databases !== 'function') {
+    if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') {
       // If database enumeration is unavailable, preserve previous behavior.
       return true;
     }
 
     try {
-      const databases = await (indexedDB as any).databases();
+      const databases = await indexedDB.databases();
       const pouchName = `pouch_${this.localCatalogDbName}`;
-      return (databases ?? []).some((db: any) => {
+      return databases.some((db) => {
         const name = `${db?.name ?? ''}`;
         return name === this.localCatalogDbName || name === pouchName;
       });
@@ -713,5 +867,11 @@ export class FormCatalogService {
       return true;
     }
     return navigator.onLine;
+  }
+
+  private assertRuntimeContext(): void {
+    if (publicRuntimeContextKey(getPublicRuntimeContext(this.configService)) !== this.runtimeContextKey) {
+      throw new Error('The catalog destination changed. Recreate the service before using another API or consumer.');
+    }
   }
 }

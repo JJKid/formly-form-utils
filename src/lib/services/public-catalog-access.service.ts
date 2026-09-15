@@ -3,6 +3,7 @@ import { Injectable } from '@angular/core';
 import { BehaviorSubject, firstValueFrom } from 'rxjs';
 import { ConfigService } from './config.service';
 import { PublicRuntimeEndpointsService } from './public-runtime-endpoints.service';
+import { getPublicRuntimeContext, publicRuntimeContextKey } from './public-runtime-context';
 
 export interface PublicCatalogAccessStatus {
   consumerAppId: string;
@@ -19,8 +20,8 @@ interface CatalogAccessResponse {
     consumerAppId: string;
     catalogAccessToken: string;
     catalogAccessTokenExpiresAt: string;
-    initialCatalogRefreshToken: string;
-    initialCatalogRefreshTokenExpiresAt: string;
+    catalogRefreshToken: string;
+    catalogRefreshTokenExpiresAt: string;
     refreshExpiresSoon: boolean;
     daysUntilRefreshExpiration: number;
   };
@@ -39,6 +40,7 @@ export class PublicCatalogAccessService {
   private catalogAccessTokenExpiresAt: string | null = null;
   private memoryRefreshToken: StoredRefreshToken | null = null;
   private renewPromise: Promise<string> | null = null;
+  private memoryContext = '';
 
   private readonly statusSubject = new BehaviorSubject<PublicCatalogAccessStatus>({
     consumerAppId: '',
@@ -55,13 +57,24 @@ export class PublicCatalogAccessService {
   ) {}
 
   async getCatalogAccessToken(): Promise<string> {
+    const context = this.getStorageKey();
+    if (this.memoryContext !== context) {
+      this.catalogAccessToken = null;
+      this.catalogAccessTokenExpiresAt = null;
+      this.memoryRefreshToken = null;
+      this.renewPromise = null;
+      this.memoryContext = context;
+    }
     if (this.catalogAccessToken && !this.isExpired(this.catalogAccessTokenExpiresAt, 5 * 60 * 1000)) {
       return this.catalogAccessToken;
     }
 
-    this.renewPromise ??= this.renewCatalogAccessToken().finally(() => {
-      this.renewPromise = null;
-    });
+    if (!this.renewPromise) {
+      const renewal = this.renewCatalogAccessToken().finally(() => {
+        if (this.renewPromise === renewal) this.renewPromise = null;
+      });
+      this.renewPromise = renewal;
+    }
     return this.renewPromise;
   }
 
@@ -78,20 +91,20 @@ export class PublicCatalogAccessService {
   }
 
   private async renewCatalogAccessToken(allowConfiguredFallback = true): Promise<string> {
-    const apiBaseUrl = this.configService.getApiBaseUrl();
-    const consumerAppId = this.configService.getConsumerAppId();
+    const { apiBaseUrl, consumerAppId } = getPublicRuntimeContext(this.configService);
+    const contextKey = this.getStorageKey();
     const storedRefreshToken = this.getStoredRefreshToken()?.token;
-    const configuredRefreshToken = this.configService.getCatalogRefreshToken();
-    const refreshToken = storedRefreshToken || configuredRefreshToken;
+    const configuredBootstrapToken = this.configService.getCatalogBootstrapToken();
+    const refreshToken = storedRefreshToken || configuredBootstrapToken;
 
     if (!apiBaseUrl || !consumerAppId || !refreshToken) {
       this.pushStatus({
         consumerAppId,
         refreshExpiresSoon: false,
         state: 'missing',
-        message: 'Catalog refresh token is not configured.',
+        message: 'No stored catalog refresh token or configured catalogBootstrapToken is available.',
       });
-      throw new Error('initialCatalogRefreshToken is not configured.');
+      throw new Error('catalogBootstrapToken is not configured.');
     }
 
     this.pushStatus({
@@ -102,34 +115,41 @@ export class PublicCatalogAccessService {
     });
 
     const endpoints = await this.endpointsService.getEndpoints();
+    if (contextKey !== this.getStorageKey()) throw new Error('Public runtime context changed while renewing catalog access. Retry in the current context.');
     const endpoint = `${apiBaseUrl}${this.interpolateConsumerAppIdPath(endpoints.renewCatalogAccess, consumerAppId)}`;
 
     try {
-      const response = await firstValueFrom(this.http.post<CatalogAccessResponse>(endpoint, {
-        initialCatalogRefreshToken: refreshToken,
-      }));
+      const credential = storedRefreshToken
+        ? { catalogRefreshToken: storedRefreshToken }
+        : { catalogBootstrapToken: configuredBootstrapToken };
+      const response = await firstValueFrom(this.http.post<CatalogAccessResponse>(endpoint, credential));
+      if (contextKey !== this.getStorageKey()) throw new Error('Public runtime context changed while renewing catalog access. Retry in the current context.');
       const catalogAccess = response?.catalogAccess;
-      if (!catalogAccess?.catalogAccessToken || !catalogAccess?.initialCatalogRefreshToken) {
-        throw new Error('Catalog access response is missing tokens.');
+      if (typeof catalogAccess?.catalogAccessToken !== 'string' || !catalogAccess.catalogAccessToken.trim()
+        || typeof catalogAccess.catalogRefreshToken !== 'string' || !catalogAccess.catalogRefreshToken.trim()
+        || catalogAccess.consumerAppId !== consumerAppId
+        || this.isExpired(catalogAccess.catalogAccessTokenExpiresAt) || this.isExpired(catalogAccess.catalogRefreshTokenExpiresAt)) {
+        throw new Error('Catalog access response has invalid tokens, expiration dates or consumer context.');
       }
 
       this.catalogAccessToken = catalogAccess.catalogAccessToken;
       this.catalogAccessTokenExpiresAt = catalogAccess.catalogAccessTokenExpiresAt;
       this.setStoredRefreshToken({
-        token: catalogAccess.initialCatalogRefreshToken,
-        expiresAt: catalogAccess.initialCatalogRefreshTokenExpiresAt,
+        token: catalogAccess.catalogRefreshToken,
+        expiresAt: catalogAccess.catalogRefreshTokenExpiresAt,
       });
       this.pushStatus({
         consumerAppId,
         catalogAccessTokenExpiresAt: catalogAccess.catalogAccessTokenExpiresAt,
-        refreshTokenExpiresAt: catalogAccess.initialCatalogRefreshTokenExpiresAt,
+        refreshTokenExpiresAt: catalogAccess.catalogRefreshTokenExpiresAt,
         refreshExpiresSoon: catalogAccess.refreshExpiresSoon,
         daysUntilRefreshExpiration: catalogAccess.daysUntilRefreshExpiration,
         state: 'ready',
       });
       return catalogAccess.catalogAccessToken;
     } catch (error: any) {
-      if (allowConfiguredFallback && storedRefreshToken && configuredRefreshToken && storedRefreshToken !== configuredRefreshToken) {
+      if (contextKey !== this.getStorageKey()) throw error;
+      if (allowConfiguredFallback && storedRefreshToken && configuredBootstrapToken && (error?.status === 401 || error?.status === 403)) {
         this.removeStoredRefreshToken();
         return this.renewCatalogAccessToken(false);
       }
@@ -149,7 +169,7 @@ export class PublicCatalogAccessService {
   private getStoredRefreshToken(): StoredRefreshToken | null {
     const storageMode = this.configService.getPublicCatalogTokenStorageMode();
     if (storageMode === 'memory') {
-      return this.memoryRefreshToken;
+      return this.memoryRefreshToken?.token && !this.isExpired(this.memoryRefreshToken.expiresAt) ? this.memoryRefreshToken : null;
     }
 
     const key = this.getStorageKey();
@@ -164,7 +184,7 @@ export class PublicCatalogAccessService {
 
     try {
       const parsed = JSON.parse(rawValue) as StoredRefreshToken;
-      if (!parsed?.token || this.isExpired(parsed.expiresAt)) {
+      if (typeof parsed?.token !== 'string' || !parsed.token.trim() || this.isExpired(parsed.expiresAt)) {
         storage?.removeItem(key);
         return null;
       }
@@ -201,8 +221,8 @@ export class PublicCatalogAccessService {
   }
 
   private getStorageKey(): string {
-    const consumerAppId = this.configService.getConsumerAppId();
-    return consumerAppId ? `formly.publicCatalog.${consumerAppId}.refreshToken` : '';
+    const context = getPublicRuntimeContext(this.configService);
+    return context.consumerAppId && context.apiBaseUrl ? `formly.publicCatalog.${publicRuntimeContextKey(context)}.refreshToken` : '';
   }
 
   private interpolateConsumerAppIdPath(pathTemplate: string, consumerAppId: string): string {
@@ -211,11 +231,8 @@ export class PublicCatalogAccessService {
   }
 
   private isExpired(expiresAt?: string | null, skewMs = 0): boolean {
-    if (!expiresAt) {
-      return false;
-    }
-    const expiresAtMs = new Date(expiresAt).getTime();
-    return Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now() + skewMs;
+    const expiresAtMs = typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
+    return !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now() + skewMs;
   }
 
   private pushStatus(status: PublicCatalogAccessStatus): void {

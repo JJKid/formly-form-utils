@@ -28,7 +28,7 @@ export interface FormlyPublicRuntimeManifest {
 
 export interface FormlyBffConfig {
   apiBaseUrl: string;
-  initialCatalogRefreshToken?: string;
+  catalogBootstrapToken?: string;
   consumerAppId?: string;
   publicRuntimeManifestPath?: string;
   publicRuntimeEndpoints?: Partial<FormlyPublicRuntimeEndpoints>;

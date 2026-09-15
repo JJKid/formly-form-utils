@@ -18,9 +18,11 @@ describe('PublicFormAccessService', () => {
     configService = jasmine.createSpyObj<ConfigService>('ConfigService', [
       'getApiBaseUrl',
       'getConsumerAppId',
+      'getPublicFormAccessSessionStorageMode',
     ]);
     configService.getApiBaseUrl.and.returnValue('https://bff.test');
     configService.getConsumerAppId.and.returnValue('consumer-app');
+    configService.getPublicFormAccessSessionStorageMode.and.returnValue('memory');
     catalogAccessService = jasmine.createSpyObj<PublicCatalogAccessService>('PublicCatalogAccessService', [
       'getCatalogAccessToken',
     ]);
@@ -104,7 +106,34 @@ describe('PublicFormAccessService', () => {
     expect(sessionService.setSession).toHaveBeenCalledOnceWith(session);
   });
 
+  it('renews a capture permission only when the backend returns its original publication version', async () => {
+    const session = { ...accessSession(), publicationVersionId: 'version-one' };
+    const pending = service.openCatalogForm('form-123', 'version-one');
+    await waitForAsyncRequestSetup();
+    httpMock.expectOne('https://bff.test/public/forms/form-123/open').flush({ accessSession: session });
+    await expectAsync(pending).toBeResolvedTo(session);
+    expect(sessionService.setSession).toHaveBeenCalledOnceWith(session);
+  });
+
+  for (const receivedVersion of ['version-two', undefined]) {
+    it(`does not replace the stored V1 permission when renewal returns ${receivedVersion ?? 'no version'}`, async () => {
+      const original = { ...accessSession(), publicationVersionId: 'version-one' };
+      sessionService.getSession.and.returnValue(original);
+      const pending = service.openCatalogForm('form-123', 'version-one');
+      const rejected = expectAsync(pending).toBeRejectedWithError(/questionnaire changed/);
+      await waitForAsyncRequestSetup();
+      httpMock.expectOne('https://bff.test/public/forms/form-123/open').flush({
+        accessSession: { ...accessSession(), publicationVersionId: receivedVersion, responseSubmissionToken: 'different-token' },
+      });
+      await rejected;
+      expect(sessionService.setSession).not.toHaveBeenCalled();
+      expect(sessionService.clearSession).not.toHaveBeenCalled();
+      expect(service.getPublicFormAccessSession('form-123')).toBe(original);
+    });
+  }
+
   it('exchanges a shared-link entryCode for a runtime access session', async () => {
+    spyOn(crypto.subtle, 'digest').and.resolveTo(new Uint8Array(32).buffer);
     const session = accessSession('form-abc');
     const sessionPromise = service.exchangeSharedLink('form-abc', 'ENTRY-42');
 
@@ -115,11 +144,61 @@ describe('PublicFormAccessService', () => {
       formId: 'form-abc',
       entryCode: 'ENTRY-42',
       consumerAppId: 'consumer-app',
+      exchangeRequestId: jasmine.any(String),
     });
     request.flush({ accessSession: session });
 
     await expectAsync(sessionPromise).toBeResolvedTo(session);
     expect(catalogAccessService.getCatalogAccessToken).not.toHaveBeenCalled();
     expect(sessionService.setSession).toHaveBeenCalledOnceWith(session);
+  });
+
+  it('preserves the shared-link exchange nonce when retrying the same code', async () => {
+    const first = await (service as any).exchangeRequestId('https://bff.test', 'form-example', 'test-entry-code');
+    expect(await (service as any).exchangeRequestId('https://bff.test', 'form-example', 'test-entry-code')).toBe(first);
+  });
+
+  it('reuses a shared-link reading session after reload without opening the catalog', async () => {
+    const session = { ...accessSession(), accessSource: 'shared-link' as const };
+    sessionService.getSession.and.returnValue(session);
+    await expectAsync(service.resumeFormAccess(session.formId)).toBeResolvedTo(session);
+    expect(catalogAccessService.getCatalogAccessToken).not.toHaveBeenCalled();
+    httpMock.expectNone(() => true);
+  });
+
+  it('does not replace an expired shared-link reading permission with a catalog permission', async () => {
+    sessionService.getSession.and.returnValue({ ...accessSession(), accessSource: 'shared-link',
+      formReadExpiresAt: new Date(Date.now() - 1000).toISOString() });
+    await expectAsync(service.resumeFormAccess('form-123')).toBeRejectedWithError(/reading permission expired/);
+    expect(catalogAccessService.getCatalogAccessToken).not.toHaveBeenCalled();
+  });
+
+  it('cannot create a new permission while offline', async () => {
+    spyOnProperty(navigator, 'onLine', 'get').and.returnValue(false);
+    await expectAsync(service.resumeFormAccess('form-123')).toBeRejectedWithError(/unexpired reading permission/);
+    httpMock.expectNone(() => true);
+  });
+
+  it('clears a permission rejected by the backend instead of using it later offline', async () => {
+    sessionService.getSession.and.returnValue(accessSession());
+    const result = service.fetchFormDefinition('form-123');
+    const rejected = expectAsync(result).toBeRejected();
+    await waitForAsyncRequestSetup();
+    httpMock.expectOne('https://bff.test/public/forms/form-123')
+      .flush({}, { status: 403, statusText: 'Forbidden' });
+    await rejected;
+    expect(sessionService.clearSession).toHaveBeenCalledOnceWith('form-123');
+  });
+
+  it('preserves the immutable publication version returned with its fields', async () => {
+    const pending = service.fetchFormDefinition('form-123', 'explicit-v1-token');
+    await waitForAsyncRequestSetup();
+    const request = httpMock.expectOne('https://bff.test/public/forms/form-123');
+    expect(request.request.headers.get('Authorization')).toBe('Bearer explicit-v1-token');
+    request.flush({ form: { _id: 'form-123', filename: 'Survey', publicationVersionId: 'version-one',
+      fields: [{ key: 'Q01', type: 'input' }] } });
+    const definition = await pending;
+    expect(definition.publicationVersionId).toBe('version-one');
+    expect(definition.formlyFields).toEqual([{ key: 'Q01', type: 'input' }]);
   });
 });

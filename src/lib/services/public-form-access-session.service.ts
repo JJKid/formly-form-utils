@@ -2,6 +2,7 @@ import { Injectable } from '@angular/core';
 import { PublicFormAccessSession } from '../interfaces/public-form-access.interface';
 import { ConfigService } from './config.service';
 import { FormlyRuntimeLoggerService } from './formly-runtime-logger.service';
+import { getPublicRuntimeContext, publicRuntimeContextKey } from './public-runtime-context';
 
 const SESSION_STORAGE_PREFIX = 'formly-runtime-access:';
 
@@ -10,6 +11,7 @@ const SESSION_STORAGE_PREFIX = 'formly-runtime-access:';
 })
 export class PublicFormAccessSessionService {
   private readonly sessionMap = new Map<string, PublicFormAccessSession>();
+  private memoryContext = '';
 
   constructor(
     private readonly configService: ConfigService,
@@ -17,11 +19,11 @@ export class PublicFormAccessSessionService {
   ) {}
 
   setSession(session: PublicFormAccessSession): void {
-    if (!session?.formId || !session?.formReadToken || !session?.responseSubmissionToken) {
+    if (!session?.formId || !session?.formReadToken || !session?.responseSubmissionToken || this.isExpired(session)) {
       return;
     }
 
-    this.sessionMap.set(session.formId, session);
+    this.sessionMap.set(this.getStorageKey(session.formId), session);
     if (this.configService.getPublicFormAccessSessionStorageMode() !== 'session' || typeof sessionStorage === 'undefined') {
       return;
     }
@@ -39,7 +41,7 @@ export class PublicFormAccessSessionService {
       return null;
     }
 
-    const inMemory = this.sessionMap.get(normalizedFormId) ?? null;
+    const inMemory = this.sessionMap.get(this.getStorageKey(normalizedFormId)) ?? null;
     if (inMemory && !this.isExpired(inMemory)) {
       return inMemory;
     }
@@ -58,12 +60,12 @@ export class PublicFormAccessSessionService {
       }
 
       const parsed = JSON.parse(stored) as PublicFormAccessSession;
-      if (this.isExpired(parsed)) {
+      if (parsed?.formId !== normalizedFormId || this.isExpired(parsed)) {
         this.clearSession(normalizedFormId);
         return null;
       }
 
-      this.sessionMap.set(normalizedFormId, parsed);
+      this.sessionMap.set(this.getStorageKey(normalizedFormId), parsed);
       return parsed;
     } catch (error) {
       this.logger.warn('Could not read public form access session.', { formId: normalizedFormId, error }, 'PublicFormAccessSession');
@@ -77,7 +79,7 @@ export class PublicFormAccessSessionService {
       return;
     }
 
-    this.sessionMap.delete(normalizedFormId);
+    this.sessionMap.delete(this.getStorageKey(normalizedFormId));
     if (typeof sessionStorage === 'undefined') {
       return;
     }
@@ -88,13 +90,23 @@ export class PublicFormAccessSessionService {
   }
 
   private getStorageKey(formId: string): string {
-    return `${SESSION_STORAGE_PREFIX}${formId}`;
+    const context = publicRuntimeContextKey(getPublicRuntimeContext(this.configService));
+    if (this.memoryContext !== context) {
+      this.sessionMap.clear();
+      this.memoryContext = context;
+    }
+    return `${SESSION_STORAGE_PREFIX}${context}:${encodeURIComponent(formId)}`;
   }
 
   private isExpired(session: PublicFormAccessSession | null | undefined): boolean {
-    if (!session?.responseSubmissionExpiresAt) {
+    if (!session?.formId || !session.formReadToken || !session.responseSubmissionToken
+      || !session.permissions || typeof session.permissions.canReadForm !== 'boolean'
+      || typeof session.permissions.canSubmitAnswers !== 'boolean'
+      || !session.responsePolicy || typeof session.responsePolicy.allowMultipleResponses !== 'boolean'
+      || (session.accessSource !== 'catalog' && session.accessSource !== 'shared-link')) {
       return true;
     }
-    return new Date(session.responseSubmissionExpiresAt).getTime() <= Date.now();
+    const expiry = Date.parse(session.responseSubmissionExpiresAt);
+    return !Number.isFinite(expiry) || expiry <= Date.now();
   }
 }

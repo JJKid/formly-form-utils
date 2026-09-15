@@ -1,10 +1,14 @@
-import { Injectable } from '@angular/core';
+import { Injectable, OnDestroy } from '@angular/core';
 import { FormlyFieldConfig } from '@ngx-formly/core';
 import { BehaviorSubject } from 'rxjs';
+import type PouchDB from 'pouchdb';
 import { ConfigService } from './config.service';
 import { PublicRuntimeEndpointsService } from './public-runtime-endpoints.service';
 import { FormlyRuntimeLoggerService } from './formly-runtime-logger.service';
 import { PublicFormAccessService } from './public-form-access.service';
+import { getPublicRuntimeContext, publicRuntimeContextKey, PublicRuntimeContext } from './public-runtime-context';
+
+const CONFIRMED_BODY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface FormAnswersSyncState {
   status: 'idle' | 'syncing' | 'paused' | 'error';
@@ -13,17 +17,8 @@ export interface FormAnswersSyncState {
   message?: string;
 }
 
-interface PouchDBPutResult {
-  ok: boolean;
-  id: string;
-  rev: string;
-}
-
-interface PouchDBAllDocsResult {
-  rows?: Array<{ doc?: StoredPublicFormAnswers }>;
-}
-
 interface StoredAnswerSyncMetadata {
+  publicationVersionId?: string;
   responseSubmissionToken?: string;
   responseSubmissionExpiresAt?: string;
   accessSource?: 'catalog' | 'shared-link';
@@ -31,6 +26,7 @@ interface StoredAnswerSyncMetadata {
   syncedAt?: string;
   storedId?: string;
   lastError?: string;
+  lastSubmissionAttemptAt?: string;
 }
 
 /**
@@ -44,8 +40,11 @@ interface StoredPublicFormAnswers extends StoredAnswerSyncMetadata {
   type: 'public-form-answer';
   formId?: string;
   formFilename: string;
-  formAnswers: unknown;
+  formAnswers?: unknown;
   submittedAt: string;
+  destination?: PublicRuntimeContext;
+  bodyRemovedAt?: string;
+  submissionAccessKey?: string;
 }
 
 interface PublicAnswerSyncItem {
@@ -72,9 +71,17 @@ export interface PublicAnswerSubmitResult {
 @Injectable({
   providedIn: 'root',
 })
-export class FormAnswersService {
-  private localPouchDB: any | null = null;
+export class FormAnswersService implements OnDestroy {
+  private destroyed = false;
+  private readonly requests = new Set<AbortController>();
+  private readonly onlineListener = () => {
+    this.pushSyncState({ online: true, message: 'Network available. Sync resumed.' });
+    void this.flushPendingAnswers().catch(error => this.logger.error('Answer sync failed.', { error }, 'FormAnswers'));
+  };
+  private readonly offlineListener = () => this.pushSyncState({ online: false, status: 'paused', message: 'Offline mode. Answers stay local.' });
+  private localPouchDB: PouchDB.Database<StoredPublicFormAnswers> | null = null;
   private initPromise: Promise<void> | null = null;
+  private storageContext?: PublicRuntimeContext;
   private flushPromise: Promise<void> | null = null;
   private readonly syncStateSubject = new BehaviorSubject<FormAnswersSyncState>({
     status: 'idle',
@@ -105,6 +112,7 @@ export class FormAnswersService {
     formFilename: string,
     formAnswers: unknown,
     options?: {
+      publicationVersionId?: string;
       responseSubmissionToken?: string;
       responseSubmissionExpiresAt?: string;
       accessSource?: 'catalog' | 'shared-link';
@@ -113,6 +121,7 @@ export class FormAnswersService {
     return this.persistPublicFormAnswers({
       formFilename,
       formAnswers,
+      publicationVersionId: options?.publicationVersionId,
       responseSubmissionToken: options?.responseSubmissionToken,
       responseSubmissionExpiresAt: options?.responseSubmissionExpiresAt,
       accessSource: options?.accessSource,
@@ -124,16 +133,19 @@ export class FormAnswersService {
     payload: unknown,
     fields: FormlyFieldConfig[] = [],
     options?: {
+      publicationVersionId?: string;
       responseSubmissionToken?: string;
       responseSubmissionExpiresAt?: string;
       accessSource?: 'catalog' | 'shared-link';
     },
   ): Promise<PublicAnswerSubmitResult> {
-    const normalizedPayload = this.normalizeFormlyPayload(payload, fields);
+    // An empty value is missing, not a platform-specific negative answer.
+    const normalizedPayload = this.asRecord(payload);
     return this.persistPublicFormAnswers({
       formId: formIdentifier,
       formFilename: formIdentifier,
       formAnswers: normalizedPayload,
+      publicationVersionId: options?.publicationVersionId,
       responseSubmissionToken: options?.responseSubmissionToken,
       responseSubmissionExpiresAt: options?.responseSubmissionExpiresAt,
       accessSource: options?.accessSource,
@@ -141,6 +153,7 @@ export class FormAnswersService {
   }
 
   async flushPendingAnswers(): Promise<void> {
+    if (this.destroyed) return;
     if (this.flushPromise) {
       return this.flushPromise;
     }
@@ -156,6 +169,28 @@ export class FormAnswersService {
     return this.syncStateSubject.value;
   }
 
+  /** Restores the durable capture receipt for this permission after navigation or reload. */
+  async getPublicCapture(formId: string, responseSubmissionToken: string): Promise<PublicAnswerSubmitResult | null> {
+    const database = await this.getLocalPouchDB();
+    const id = await this.captureDocumentId(formId, responseSubmissionToken);
+    if (!id) return null;
+    const doc = await this.findCaptureDocument(database, id);
+    if (!doc) return null;
+    this.assertDestination(doc);
+    return this.captureResult(doc);
+  }
+
+  ngOnDestroy(): void {
+    this.destroyed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', this.onlineListener);
+      window.removeEventListener('offline', this.offlineListener);
+    }
+    this.requests.forEach(request => request.abort());
+    void Promise.resolve(this.initPromise).then(() => this.flushPromise)
+      .finally(() => this.localPouchDB?.close()).catch(() => undefined);
+  }
+
   /**
    * Always persists the answer locally first and then attempts an immediate sync.
    * The returned delivery state reflects the latest local sync status after that attempt.
@@ -164,39 +199,73 @@ export class FormAnswersService {
     formId?: string;
     formFilename: string;
     formAnswers: unknown;
+    publicationVersionId?: string;
     responseSubmissionToken?: string;
     responseSubmissionExpiresAt?: string;
     accessSource?: 'catalog' | 'shared-link';
   }): Promise<PublicAnswerSubmitResult> {
     const localPouchDB = await this.getLocalPouchDB();
+    const captureId = await this.captureDocumentId(input.formId ?? input.formFilename, input.responseSubmissionToken);
+    this.assertCurrentContext();
+    const existingCapture = captureId ? await this.findCaptureDocument(localPouchDB, captureId) : null;
+    if (existingCapture) {
+      this.assertDestination(existingCapture);
+      return this.captureResult(existingCapture);
+    }
+    const permission = this.publicFormAccess.getPublicFormAccessSession(input.formId ?? input.formFilename);
+    const publicationVersionId = input.publicationVersionId
+      ?? (permission?.responseSubmissionToken === input.responseSubmissionToken ? permission?.publicationVersionId : undefined);
     const document: StoredPublicFormAnswers = {
-      _id: `formAnswers:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`,
+      // One capture per permission, including across tabs. A new response requires a new access session.
+      _id: captureId ?? `formAnswers:${crypto.randomUUID()}`,
       type: 'public-form-answer',
       formId: input.formId,
       formFilename: input.formFilename,
       formAnswers: input.formAnswers,
+      publicationVersionId,
       submittedAt: new Date().toISOString(),
       responseSubmissionToken: `${input.responseSubmissionToken ?? ''}`.trim() || undefined,
       responseSubmissionExpiresAt: `${input.responseSubmissionExpiresAt ?? ''}`.trim() || undefined,
       accessSource: input.accessSource,
       syncStatus: 'pending',
+      destination: { ...this.storageContext! },
+      submissionAccessKey: captureId ?? undefined,
     };
 
-    const result: PouchDBPutResult = await localPouchDB.put(document);
+    let result: PouchDB.Core.Response;
+    try {
+      result = await localPouchDB.put(document);
+    } catch (error: any) {
+      if (error?.status !== 409 || !captureId) throw error;
+      const existing = await localPouchDB.get(captureId);
+      this.assertDestination(existing);
+      // Never overwrite an earlier payload whose confirmation may have been lost.
+      return this.captureResult(existing);
+    }
 
     this.pushSyncState({
       status: 'paused',
       message: 'Answer stored locally. Sync scheduled.',
     });
 
-    await this.flushPendingAnswers();
-
-    const latestDoc = await localPouchDB.get(result.id) as StoredPublicFormAnswers;
+    let latestDoc: StoredPublicFormAnswers;
+    try {
+      // A flush already in flight may have taken its snapshot before this capture existed.
+      if (this.flushPromise) await this.flushPromise;
+      await this.flushPendingAnswers();
+      latestDoc = await localPouchDB.get(result.id);
+    } catch {
+      // The initial write succeeded. Do not tell the caller to create another capture.
+      const message = 'The answer was stored locally, but its delivery status could not be checked. Retry sync with the existing capture.';
+      this.pushSyncState({ status: 'error', message });
+      return { localId: result.id, localRevision: result.rev, delivery: 'sync-error',
+        message, syncState: this.getSyncStateSnapshot() };
+    }
     const syncState = this.getSyncStateSnapshot();
     if (latestDoc.syncStatus === 'synced') {
       return {
         localId: result.id,
-        localRevision: result.rev,
+        localRevision: latestDoc._rev ?? result.rev,
         delivery: 'synced',
         message: 'Answer stored locally and synced with the BFF.',
         syncState,
@@ -206,7 +275,7 @@ export class FormAnswersService {
     if (latestDoc.syncStatus === 'error') {
       return {
         localId: result.id,
-        localRevision: result.rev,
+        localRevision: latestDoc._rev ?? result.rev,
         delivery: 'sync-error',
         message: latestDoc.lastError || syncState.message || 'Answer stored locally but BFF sync failed.',
         syncState,
@@ -215,7 +284,7 @@ export class FormAnswersService {
 
     return {
       localId: result.id,
-      localRevision: result.rev,
+      localRevision: latestDoc._rev ?? result.rev,
       delivery: 'stored-local',
       message: syncState.message || 'Answer stored locally. Sync is still pending.',
       syncState,
@@ -227,11 +296,38 @@ export class FormAnswersService {
    * This is application-level synchronization, not native PouchDB replication.
    */
   private async doFlushPendingAnswers(): Promise<void> {
-    const bffBaseUrl = this.configService.getApiBaseUrl();
+    const localPouchDB = await this.getLocalPouchDB();
+    const allDocs = await localPouchDB.allDocs({ include_docs: true });
+    const compactedReceipts: string[] = [];
+    for (const row of allDocs.rows) {
+      const doc = row.doc;
+      const syncedAt = typeof doc?.syncedAt === 'string' ? Date.parse(doc.syncedAt) : NaN;
+      if (doc?.type === 'public-form-answer' && doc.syncStatus === 'synced' && doc.storedId
+        && doc.destination && publicRuntimeContextKey(doc.destination) === publicRuntimeContextKey(this.storageContext!)
+        && Number.isFinite(syncedAt) && syncedAt <= Date.now() - CONFIRMED_BODY_RETENTION_MS
+        && ('formAnswers' in doc || !doc.bodyRemovedAt)) {
+        if ('formAnswers' in doc) {
+          const { formAnswers: _confirmedBody, bodyRemovedAt: _removedAt, ...receipt } = doc;
+          await localPouchDB.put(receipt);
+        }
+        compactedReceipts.push(doc._id);
+      }
+    }
+    if (compactedReceipts.length) {
+      // Removing a property creates a revision; compaction removes its old body.
+      // Mark completion only afterwards so a failed compaction is retried.
+      await localPouchDB.compact();
+      for (const id of compactedReceipts) {
+        const receipt = await localPouchDB.get(id);
+        await localPouchDB.put({ ...receipt, bodyRemovedAt: new Date().toISOString() });
+      }
+    }
+    const retentionNotice = compactedReceipts.length ? ` Removed ${compactedReceipts.length} confirmed answer bodies after 7 days; receipts and pending answers were kept.` : '';
+    const bffBaseUrl = this.storageContext!.apiBaseUrl;
     if (!bffBaseUrl) {
       this.pushSyncState({
         status: 'paused',
-        message: 'No BFF configured. Answers stay local.',
+        message: `No BFF configured. Answers stay local.${retentionNotice}`,
       });
       return;
     }
@@ -240,17 +336,16 @@ export class FormAnswersService {
       this.pushSyncState({
         status: 'paused',
         online: false,
-        message: 'Offline mode. Pending answers remain local.',
+        message: `Offline mode. Pending answers remain local.${retentionNotice}`,
       });
       return;
     }
 
-    const localPouchDB = await this.getLocalPouchDB();
     const pendingDocs = await this.listPendingDocuments(localPouchDB);
     if (pendingDocs.length === 0) {
       this.pushSyncState({
         status: 'paused',
-        message: 'No pending answers to sync.',
+        message: `No pending answers to sync.${retentionNotice}`,
       });
       return;
     }
@@ -260,42 +355,40 @@ export class FormAnswersService {
       message: `Syncing ${pendingDocs.length} pending answers.`,
     });
 
-    try {
-      const groups = this.groupPendingDocuments(pendingDocs);
-      let syncedCount = 0;
-
-      for (const group of groups) {
-        const authorizedGroup = await this.ensureValidSubmissionAccess(localPouchDB, group);
-        const response = await this.postPendingAnswers(bffBaseUrl, authorizedGroup);
-        const syncedLocalIds = new Map<string, string>();
-        (response.items ?? []).forEach((item) => {
-          if (item?.localId) {
-            syncedLocalIds.set(item.localId, item.storedId);
+    let syncedCount = 0;
+    let lastError: string | undefined;
+    for (const group of this.groupPendingDocuments(pendingDocs)) {
+      if (this.destroyed) break;
+      let currentGroup = group;
+      try {
+        currentGroup.forEach(doc => this.assertDestination(doc));
+        currentGroup = await this.ensureValidSubmissionAccess(localPouchDB, group);
+        // Persist attempt identity before HTTP: a lost reply may still mean the server stored it.
+        currentGroup = await Promise.all(currentGroup.map(async doc => {
+          const attempted = { ...doc, lastSubmissionAttemptAt: doc.lastSubmissionAttemptAt ?? new Date().toISOString() };
+          const receipt = await localPouchDB.put(attempted);
+          return { ...attempted, _rev: receipt.rev };
+        }));
+        const response = await this.postPendingAnswers(bffBaseUrl, currentGroup);
+        const receipts = Array.isArray(response?.items) ? response.items : [];
+        for (const doc of currentGroup) {
+          const matches = receipts.filter(item => item?.localId === doc._id && typeof item.storedId === 'string' && item.storedId.trim());
+          if (matches.length === 1) {
+            await this.markDocumentSynced(localPouchDB, doc, matches[0].storedId);
+            syncedCount++;
+          } else {
+            lastError = 'The backend did not confirm this answer. Retry with the same localId.';
+            await this.markDocumentError(localPouchDB, doc, lastError);
           }
-        });
-
-        for (const doc of authorizedGroup) {
-          const storedId = syncedLocalIds.get(doc._id) ?? null;
-          await this.markDocumentSynced(localPouchDB, doc, storedId);
         }
-
-        syncedCount += authorizedGroup.length;
+      } catch (error: unknown) {
+        lastError = error instanceof Error ? error.message : 'Public answer sync failed.';
+        this.logger.error('Public answer sync failed.', { message: lastError }, 'FormAnswers');
+        for (const doc of currentGroup) await this.markDocumentError(localPouchDB, doc, lastError);
       }
-
-      this.pushSyncState({
-        status: 'paused',
-        message: `Synced ${syncedCount} answers with the BFF.`,
-      });
-    } catch (error: any) {
-      this.logger.error('Public answer sync failed.', { error }, 'FormAnswers');
-      for (const doc of pendingDocs) {
-        await this.markDocumentError(localPouchDB, doc, error?.message ?? 'Unknown sync error');
-      }
-      this.pushSyncState({
-        status: 'error',
-        message: error?.message ?? 'Public answer sync failed.',
-      });
     }
+    this.pushSyncState({ status: lastError ? 'error' : 'paused',
+      message: `${lastError ?? `Synced ${syncedCount} answers with the BFF.`}${retentionNotice}` });
   }
 
   /**
@@ -307,7 +400,10 @@ export class FormAnswersService {
     pendingDocs: StoredPublicFormAnswers[],
   ): Promise<PublicAnswerSyncResponse> {
     const responseSubmissionToken = `${pendingDocs[0]?.responseSubmissionToken ?? ''}`.trim();
+    pendingDocs.forEach(doc => this.assertDestination(doc));
     const endpoints = await this.endpointsService.getEndpoints();
+    pendingDocs.forEach(doc => this.assertDestination(doc));
+    if (bffBaseUrl !== this.storageContext?.apiBaseUrl) throw new Error('Answer destination does not match the configured runtime. The capture was kept locally.');
     const endpoint = `${bffBaseUrl}${endpoints.submitFormAnswers}`;
     if (!responseSubmissionToken) {
       throw new Error('Public answer sync requires responseSubmissionToken.');
@@ -323,7 +419,7 @@ export class FormAnswersService {
       })),
     };
 
-    const response = await this.fetchWithAuth(endpoint, {
+    return this.fetchJsonWithAuth(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -332,21 +428,10 @@ export class FormAnswersService {
       body: JSON.stringify(body),
     });
 
-    if (response.status === 401) {
-      await this.handleUnauthorized();
-      throw new Error('BFF rejected the answer sync as unauthorized.');
-    }
-
-    if (!response.ok) {
-      const detail = await response.text();
-      throw new Error(`BFF answer sync failed: ${detail || response.statusText}`);
-    }
-
-    return response.json() as Promise<PublicAnswerSyncResponse>;
   }
 
   private async ensureValidSubmissionAccess(
-    localPouchDB: any,
+    localPouchDB: PouchDB.Database<StoredPublicFormAnswers>,
     pendingDocs: StoredPublicFormAnswers[],
   ): Promise<StoredPublicFormAnswers[]> {
     const first = pendingDocs[0];
@@ -354,17 +439,26 @@ export class FormAnswersService {
     if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
       return pendingDocs;
     }
+    if (pendingDocs.some(doc => doc.lastSubmissionAttemptAt)) {
+      throw new Error('The permission expired after a submission attempt. Keep this capture and ask the survey owner to verify receipt before opening a new access session; resending under another session could duplicate it.');
+    }
 
     if (first?.accessSource !== 'catalog' || !first.formId) {
       throw new Error('The response submission permission expired. Open the shared link again to continue.');
     }
 
-    const session = await this.publicFormAccess.openCatalogForm(first.formId);
+    if (!first.publicationVersionId || pendingDocs.some(doc => doc.publicationVersionId !== first.publicationVersionId)) {
+      throw new Error('The original publication version is unknown. Keep this capture and ask the survey owner to review it; it cannot be sent under a new permission automatically.');
+    }
+
+    const session = await this.publicFormAccess.openCatalogForm(first.formId, first.publicationVersionId);
+    this.assertCurrentContext();
     const refreshedDocs: StoredPublicFormAnswers[] = [];
     for (const doc of pendingDocs) {
       const refreshed: StoredPublicFormAnswers = {
         ...doc,
         responseSubmissionToken: session.responseSubmissionToken,
+        submissionAccessKey: await this.captureDocumentId(doc.formId ?? doc.formFilename, session.responseSubmissionToken) ?? undefined,
         responseSubmissionExpiresAt: session.responseSubmissionExpiresAt,
         accessSource: session.accessSource,
         syncStatus: 'pending',
@@ -377,27 +471,28 @@ export class FormAnswersService {
   }
 
   private async ensurePouchDB(): Promise<void> {
+    this.assertCurrentContext();
     if (this.localPouchDB) {
       return;
     }
 
     const pouchDBConfig = this.configService.getPouchDBConfig();
-    if (!pouchDBConfig?.localAnswersStoreName) {
+    if (typeof pouchDBConfig?.localAnswersStoreName !== 'string' || !pouchDBConfig.localAnswersStoreName.trim()) {
       throw new Error('PouchDB localAnswersStoreName configuration not found.');
     }
 
     if (!this.initPromise) {
       this.initPromise = (async () => {
-        const module = await import('pouchdb');
-        const PouchDBConstructor = (module as any).default ?? module;
-        this.localPouchDB = new PouchDBConstructor(pouchDBConfig.localAnswersStoreName);
-      })();
+        const { default: PouchDBConstructor } = await import('pouchdb');
+        this.localPouchDB = new PouchDBConstructor<StoredPublicFormAnswers>(`${pouchDBConfig.localAnswersStoreName}:${publicRuntimeContextKey(this.storageContext!)}`);
+      })().finally(() => { this.initPromise = null; });
     }
 
     await this.initPromise;
+    this.assertCurrentContext();
   }
 
-  private async getLocalPouchDB(): Promise<any> {
+  private async getLocalPouchDB(): Promise<PouchDB.Database<StoredPublicFormAnswers>> {
     await this.ensurePouchDB();
     if (!this.localPouchDB) {
       throw new Error('PouchDB not initialized.');
@@ -405,33 +500,37 @@ export class FormAnswersService {
     return this.localPouchDB;
   }
 
-  private async listPendingDocuments(localPouchDB: any): Promise<StoredPublicFormAnswers[]> {
-    const result = await localPouchDB.allDocs({ include_docs: true }) as PouchDBAllDocsResult;
-    return (result.rows ?? [])
+  private async listPendingDocuments(localPouchDB: PouchDB.Database<StoredPublicFormAnswers>): Promise<StoredPublicFormAnswers[]> {
+    const result = await localPouchDB.allDocs({ include_docs: true });
+    return result.rows
       .map((row) => row.doc)
-      .filter((doc): doc is StoredPublicFormAnswers => !!doc && doc.type === 'public-form-answer')
+      .filter((doc): doc is PouchDB.Core.ExistingDocument<StoredPublicFormAnswers> => !!doc && doc.type === 'public-form-answer')
       .filter((doc) => doc.syncStatus !== 'synced');
   }
 
-  private async markDocumentSynced(localPouchDB: any, doc: StoredPublicFormAnswers, storedId: string | null): Promise<void> {
+  private async markDocumentSynced(localPouchDB: PouchDB.Database<StoredPublicFormAnswers>, doc: StoredPublicFormAnswers, storedId: string | null): Promise<void> {
+    const current = await localPouchDB.get(doc._id);
     await localPouchDB.put({
-      ...doc,
+      ...current,
       syncStatus: 'synced',
       syncedAt: new Date().toISOString(),
       storedId: storedId ?? doc.storedId,
       lastError: undefined,
+      responseSubmissionToken: undefined,
     });
   }
 
-  private async markDocumentError(localPouchDB: any, doc: StoredPublicFormAnswers, message: string): Promise<void> {
+  private async markDocumentError(localPouchDB: PouchDB.Database<StoredPublicFormAnswers>, doc: StoredPublicFormAnswers, message: string): Promise<void> {
+    const current = await localPouchDB.get(doc._id);
+    if (current.syncStatus === 'synced') return;
     await localPouchDB.put({
-      ...doc,
+      ...current,
       syncStatus: 'error',
       lastError: message,
     });
   }
 
-  private async fetchWithAuth(url: string, options: RequestInit): Promise<Response> {
+  private async fetchJsonWithAuth(url: string, options: RequestInit): Promise<PublicAnswerSyncResponse> {
     const authAdapter = this.configService.getAuthAdapter();
     const headers = new Headers(options.headers ?? {});
     const bearerToken = authAdapter?.getAccessToken ? await authAdapter.getAccessToken() : null;
@@ -446,11 +545,25 @@ export class FormAnswersService {
       headers.set('X-CSRF-Token', csrfToken);
     }
 
-    return fetch(url, {
-      ...options,
-      headers,
-      credentials: authAdapter?.requestCredentialsPolicy ?? 'include',
-    });
+    if (this.destroyed) throw new Error('Answer synchronization has stopped.');
+    this.assertCurrentContext();
+    const controller = new AbortController();
+    this.requests.add(controller);
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch(url, { ...options, headers, signal: controller.signal,
+        credentials: authAdapter?.requestCredentialsPolicy ?? 'include' });
+      if (response.status === 401) {
+        await this.handleUnauthorized();
+        throw new Error('BFF rejected the answer sync as unauthorized.');
+      }
+      if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(`BFF answer sync failed: ${detail || response.statusText}`);
+      }
+      // Keep cancellation active until the response body, not just its headers, is read.
+      return await response.json() as PublicAnswerSyncResponse;
+    } finally { clearTimeout(timer); this.requests.delete(controller); }
   }
 
   private async handleUnauthorized(): Promise<void> {
@@ -465,13 +578,8 @@ export class FormAnswersService {
       return;
     }
 
-    window.addEventListener('online', () => {
-      this.pushSyncState({ online: true, message: 'Network available. Sync resumed.' });
-      void this.flushPendingAnswers();
-    });
-    window.addEventListener('offline', () => {
-      this.pushSyncState({ online: false, status: 'paused', message: 'Offline mode. Answers stay local.' });
-    });
+    window.addEventListener('online', this.onlineListener);
+    window.addEventListener('offline', this.offlineListener);
   }
 
   private isBrowserOnline(): boolean {
@@ -497,90 +605,67 @@ export class FormAnswersService {
 
     for (const doc of pendingDocs) {
       const key = doc.responseSubmissionToken
-        ? `response-submission:${doc.responseSubmissionToken}`
-        : 'token:missing';
+        ? `response-submission:${doc.responseSubmissionToken}:${doc.formId ?? doc.formFilename}`
+        : `token:missing:${doc.formId ?? doc.formFilename}`;
       const bucket = grouped.get(key) ?? [];
       bucket.push(doc);
       grouped.set(key, bucket);
     }
 
-    return Array.from(grouped.values());
-  }
-
-  private normalizeFormlyPayload(
-    payload: unknown,
-    fields: FormlyFieldConfig[],
-  ): Record<string, unknown> {
-    const normalized = this.asRecord(payload);
-    const prefixes = this.collectNoAnswerPrefixes(fields);
-
-    Object.entries(normalized).forEach(([key, value]) => {
-      if (value !== '') {
-        return;
-      }
-      if (this.shouldSkipNoAnswerNormalizationKey(key)) {
-        return;
-      }
-      if (prefixes.some((prefix) => key.startsWith(prefix))) {
-        normalized[key] = 'N';
-      }
-    });
-
-    return normalized;
-  }
-
-  private collectNoAnswerPrefixes(fields: FormlyFieldConfig[]): string[] {
-    const prefixes: string[] = [];
-
-    const walk = (fieldList: FormlyFieldConfig[]): void => {
-      (fieldList ?? []).forEach((field) => {
-        const type = `${field?.type ?? ''}`.trim().toLowerCase();
-        const key = this.resolveFieldKey(field);
-        if (key) {
-          const isMatrixMultiple =
-            type === 'matrix'
-            && `${field?.props?.['matrix']?.['selectionMode'] ?? field?.props?.['selectionMode'] ?? ''}`.trim().toLowerCase() === 'multiple';
-          const isMultiChoice =
-            type === 'checkboxwithtext'
-            || type === 'multicheckbox'
-            || ((type === 'selectinline' || type === 'select') && !!field?.props?.['multiple']);
-          if (isMatrixMultiple || isMultiChoice) {
-            prefixes.push(`${key}_`);
-          }
-        }
-
-        if (Array.isArray(field?.fieldGroup) && field.fieldGroup.length > 0) {
-          walk(field.fieldGroup);
-        }
-      });
-    };
-
-    walk(fields ?? []);
-    return prefixes;
-  }
-
-  private resolveFieldKey(field: FormlyFieldConfig): string {
-    if (typeof field?.key === 'string') {
-      return field.key.trim();
+    // The backend accepts at most 100 captures per request.
+    const batches: StoredPublicFormAnswers[][] = [];
+    for (const group of grouped.values()) {
+      for (let index = 0; index < group.length; index += 100) batches.push(group.slice(index, index + 100));
     }
-    if (typeof field?.key === 'number') {
-      return `${field.key}`;
-    }
-    return '';
+    return batches;
   }
 
   private asRecord(payload: unknown): Record<string, unknown> {
     if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
       return { ...(payload as Record<string, unknown>) };
     }
-    return {};
+    throw new Error('Form answers must be an object containing response keys and values.');
   }
 
-  private shouldSkipNoAnswerNormalizationKey(key: string): boolean {
-    const normalizedKey = `${key ?? ''}`.toLowerCase();
-    return normalizedKey.endsWith('_value')
-      || normalizedKey.endsWith('_comment')
-      || normalizedKey.endsWith('__othercomment')
-      || normalizedKey.endsWith('__comments');
+  private assertCurrentContext(): void {
+    const current = getPublicRuntimeContext(this.configService);
+    this.storageContext ??= current;
+    if (publicRuntimeContextKey(current) !== publicRuntimeContextKey(this.storageContext)) {
+      throw new Error('Public runtime destination changed. Reload the application before reading or syncing answers; existing captures were kept in their original partition.');
+    }
   }
+
+  private assertDestination(doc: StoredPublicFormAnswers): void {
+    this.assertCurrentContext();
+    if (!doc.destination || publicRuntimeContextKey(doc.destination) !== publicRuntimeContextKey(this.storageContext!)) {
+      throw new Error('This capture has a different or missing destination context. It was kept locally and will not be sent automatically.');
+    }
+  }
+
+  private async captureDocumentId(formId: string, token?: string): Promise<string | null> {
+    if (!token?.trim()) return null;
+    // A non-secret stable identifier lets receipts survive token removal after confirmation.
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([formId, token.trim()])));
+    return `formAnswers:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')}`;
+  }
+
+  private captureResult(doc: StoredPublicFormAnswers): PublicAnswerSubmitResult {
+    return {
+      localId: doc._id, localRevision: doc._rev ?? '',
+      delivery: doc.syncStatus === 'synced' ? 'synced' : doc.syncStatus === 'error' ? 'sync-error' : 'stored-local',
+      message: doc.syncStatus === 'synced' ? 'This capture was already confirmed by the server.' : 'This capture is already stored locally. Retry synchronization with its existing localId.',
+      syncState: this.getSyncStateSnapshot(),
+    };
+  }
+
+  private async findCaptureDocument(database: PouchDB.Database<StoredPublicFormAnswers>, id: string): Promise<StoredPublicFormAnswers | null> {
+    try { return await database.get(id); }
+    catch (error: any) { if (error?.status !== 404) throw error; }
+    const result = await database.allDocs({ include_docs: true });
+    const matches = result.rows.map(row => row.doc).filter((doc): doc is PouchDB.Core.ExistingDocument<StoredPublicFormAnswers> =>
+      !!doc && doc.type === 'public-form-answer' && doc.submissionAccessKey === id);
+    if (matches.length > 1) throw new Error('More than one saved capture uses this permission. Verify the existing receipts before creating another response.');
+    return matches[0] ?? null;
+  }
+
 }

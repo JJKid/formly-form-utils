@@ -2,19 +2,15 @@
 {
   "compileOnSave": false,
   "compilerOptions": {
-    "paths": {
-      "pouchdb": ["src/typings/pouchdb.d.ts"]
-    },
-    "typeRoots": [
-      "src/typings",
-      "node_modules/@types"
-    ],
     "allowSyntheticDefaultImports": true,
     "esModuleInterop": true,
     "baseUrl": "./",
     "outDir": "./dist/out-tsc",
     "forceConsistentCasingInFileNames": true,
     "strict": true,
+    // @types/pouchdb-core 7.0.15 declares Buffer with pre-TS 5.9 TypedArray signatures.
+    // Application code still uses the complete database and document declarations.
+    "skipLibCheck": true,
     "noImplicitOverride": true,
     "noPropertyAccessFromIndexSignature": true,
     "noImplicitReturns": true,

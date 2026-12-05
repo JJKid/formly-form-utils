@@ -1,5 +1,4 @@
 import { User } from "./user.interface";
-
 export interface Form {
     filename: string;
     addedFields: Array<any>;

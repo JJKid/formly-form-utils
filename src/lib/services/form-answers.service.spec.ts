@@ -1,16 +1,42 @@
-import { TestBed } from '@angular/core/testing';
-
+import PouchDB from 'pouchdb';
+import { ConfigService } from './config.service';
 import { FormAnswersService } from './form-answers.service';
 
 describe('FormAnswersService', () => {
   let service: FormAnswersService;
+  let database: PouchDB.Database<{ formFilename: string; formAnswers: unknown }>;
 
   beforeEach(() => {
-    TestBed.configureTestingModule({});
-    service = TestBed.inject(FormAnswersService);
+    const name = `utils-test-${globalThis.crypto.randomUUID()}`;
+    database = new PouchDB(name);
+    service = new FormAnswersService(new ConfigService({
+      pouchDB: { localAnswersDb: name, localFormsCatalogDb: '', remote: '' },
+      mongoDB: { baseURL: '' },
+    }));
   });
 
-  it('should be created', () => {
-    expect(service).toBeTruthy();
+  afterEach(async () => {
+    await database.destroy();
+  });
+
+  it('saves two submissions with the same timestamp without overwriting the first', async () => {
+    const timestamp = Date.now();
+    spyOn(Date, 'now').and.returnValue(timestamp);
+
+    const results = await Promise.all([
+      service.addPublicFormAnswers('survey', { Q1: 'first' }),
+      service.addPublicFormAnswersFromFormly('survey', { Q1: 'second' }),
+    ]);
+    const { rows } = await database.allDocs({ include_docs: true });
+
+    expect(rows.length).toBe(2);
+    expect(rows[0].id).toBe(`formAnswers:${timestamp}`);
+    expect(rows.map(row => row.doc?.formFilename)).toEqual(['survey', 'survey']);
+    expect(rows.map(row => row.doc?.formAnswers)).toEqual(jasmine.arrayWithExactContents([
+      { Q1: 'first' }, { Q1: 'second' },
+    ]));
+    expect(results).toEqual(jasmine.arrayWithExactContents(rows.map(row =>
+      `Saved form answers: ${row.id} Revision: ${row.value.rev}`,
+    )));
   });
 });

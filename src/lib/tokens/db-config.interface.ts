@@ -1,13 +1,12 @@
 export interface PouchDBConfig {
-  local: string;
-  remote: string;
+    localAnswersDb: string;
+    localFormsCatalogDb: string;
+    remote: string;
 }
-
 export interface MongoDBConfig {
-  baseURL: string;
+    baseURL: string;
 }
-
 export interface DBConfig {
-  pouchDB: PouchDBConfig;
-  mongoDB: MongoDBConfig;
+    pouchDB: PouchDBConfig;
+    mongoDB: MongoDBConfig;
 }

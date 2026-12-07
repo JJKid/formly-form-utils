@@ -98,8 +98,7 @@ export class FormAnswersService {
 
     if (!this.initPromise) {
       this.initPromise = (async () => {
-        const module = await import('pouchdb');
-        const PouchDBConstructor = (module as any).default ?? module;
+        const { default: PouchDBConstructor } = await import('#utils-pouchdb');
         this.localPouchDB = new PouchDBConstructor(this.pouchDBConfig!.localAnswersDb);
         this.remoteCouchDB = this.pouchDBConfig!.remote;
 

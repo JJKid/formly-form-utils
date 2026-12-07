@@ -1,4 +1,4 @@
-import PouchDB from 'pouchdb';
+import PouchDB from '#utils-pouchdb';
 import { ConfigService } from './config.service';
 import { FormAnswersService } from './form-answers.service';
 
@@ -16,12 +16,13 @@ describe('FormAnswersService', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await database.destroy();
   });
 
   it('saves two submissions with the same timestamp without overwriting the first', async () => {
     const timestamp = Date.now();
-    spyOn(Date, 'now').and.returnValue(timestamp);
+    vi.spyOn(Date, 'now').mockReturnValue(timestamp);
 
     const results = await Promise.all([
       service.addPublicFormAnswers('survey', { Q1: 'first' }),
@@ -32,10 +33,11 @@ describe('FormAnswersService', () => {
     expect(rows.length).toBe(2);
     expect(rows[0].id).toBe(`formAnswers:${timestamp}`);
     expect(rows.map(row => row.doc?.formFilename)).toEqual(['survey', 'survey']);
-    expect(rows.map(row => row.doc?.formAnswers)).toEqual(jasmine.arrayWithExactContents([
+    expect(rows.map(row => row.doc?.formAnswers)).toEqual(expect.arrayContaining([
       { Q1: 'first' }, { Q1: 'second' },
     ]));
-    expect(results).toEqual(jasmine.arrayWithExactContents(rows.map(row =>
+    expect(results).toHaveLength(2);
+    expect(results).toEqual(expect.arrayContaining(rows.map(row =>
       `Saved form answers: ${row.id} Revision: ${row.value.rev}`,
     )));
   });

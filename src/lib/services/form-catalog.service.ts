@@ -547,15 +547,15 @@ export class FormCatalogService {
     if (this.localPouchDB) {
       return;
     }
-    if (!this.localCatalogDbName) {
+    const dbName = this.localCatalogDbName;
+    if (!dbName) {
       throw new Error('PouchDB local catalog name is not configured.');
     }
 
     if (!this.initPromise) {
       this.initPromise = (async () => {
-        const module = await import('pouchdb');
-        const PouchDBConstructor = (module as any).default ?? module;
-        this.localPouchDB = new PouchDBConstructor(this.localCatalogDbName);
+        const { default: PouchDBConstructor } = await import('#utils-pouchdb');
+        this.localPouchDB = new PouchDBConstructor(dbName);
       })();
     }
     await this.initPromise;
@@ -677,9 +677,10 @@ export class FormCatalogService {
     try {
       const databases = await (indexedDB as any).databases();
       const pouchName = `pouch_${this.localCatalogDbName}`;
+      const indexedDbName = `_pouch_${this.localCatalogDbName}`;
       return (databases ?? []).some((db: any) => {
         const name = `${db?.name ?? ''}`;
-        return name === this.localCatalogDbName || name === pouchName;
+        return name === this.localCatalogDbName || name === pouchName || name === indexedDbName;
       });
     } catch {
       return true;

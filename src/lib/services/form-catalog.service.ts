@@ -506,7 +506,7 @@ export class FormCatalogService {
       return null;
     }
 
-    const formlyFields = this.sanitizeFormlyFields(Array.isArray(record.fields) ? record.fields : []);
+    const formlyFields = Array.isArray(record.fields) ? record.fields : [];
     const title = `${record.title ?? record.filename ?? id}`.trim() || id;
     const description = `${record.description ?? ''}`.trim();
     const projectId = this.resolveProjectId(record);
@@ -561,91 +561,6 @@ export class FormCatalogService {
 
   private resolveProjectId(record: FormRecord): string {
     return `${record.projectId ?? record.project_id ?? ''}`.trim();
-  }
-
-  private sanitizeFormlyFields(fields: FormlyFieldConfig[]): FormlyFieldConfig[] {
-    return fields.map((field) => this.sanitizeFormlyField(field));
-  }
-
-  private sanitizeFormlyField(field: FormlyFieldConfig): FormlyFieldConfig {
-    const copy: FormlyFieldConfig = { ...(field ?? {}) };
-    copy.validators = this.sanitizeValidatorBag(copy.validators);
-    copy.asyncValidators = this.sanitizeValidatorBag(copy.asyncValidators);
-
-    if (Array.isArray(copy.fieldGroup)) {
-      copy.fieldGroup = copy.fieldGroup.map((child) => this.sanitizeFormlyField(child));
-    }
-
-    if (copy.fieldArray && typeof copy.fieldArray === 'object') {
-      copy.fieldArray = this.sanitizeFormlyField(copy.fieldArray as FormlyFieldConfig);
-    }
-
-    return copy;
-  }
-
-  private sanitizeValidatorBag(
-    value: FormlyFieldConfig['validators'] | FormlyFieldConfig['asyncValidators'],
-  ): FormlyFieldConfig['validators'] | FormlyFieldConfig['asyncValidators'] | undefined {
-    if (!value || typeof value !== 'object') {
-      return value;
-    }
-
-    const normalized: Record<string, unknown> = {};
-    for (const [key, candidate] of Object.entries(value as Record<string, unknown>)) {
-      if (key === 'validation') {
-        const list = Array.isArray(candidate)
-          ? candidate
-            .map((item) => this.normalizeValidatorCandidate('', item))
-            .filter((item) => item != null)
-          : [];
-        if (list.length > 0) {
-          normalized['validation'] = list;
-        }
-        continue;
-      }
-
-      const normalizedCandidate = this.normalizeValidatorCandidate(key, candidate);
-      if (normalizedCandidate == null) {
-        continue;
-      }
-      normalized[key] = normalizedCandidate;
-    }
-
-    return Object.keys(normalized).length > 0
-      ? (normalized as FormlyFieldConfig['validators'] | FormlyFieldConfig['asyncValidators'])
-      : undefined;
-  }
-
-  private normalizeValidatorCandidate(name: string, candidate: unknown): unknown {
-    if (candidate == null || candidate === false) {
-      return undefined;
-    }
-
-    if (candidate === true) {
-      return name || undefined;
-    }
-
-    const candidateType = typeof candidate;
-    if (candidateType === 'string' || candidateType === 'function') {
-      return candidate;
-    }
-
-    if (candidateType !== 'object') {
-      return undefined;
-    }
-
-    if (Array.isArray(candidate)) {
-      return candidate;
-    }
-
-    const asObject = candidate as Record<string, unknown>;
-    if (asObject['name'] || asObject['expression'] || asObject['validation']) {
-      return asObject;
-    }
-
-    // Some exported forms use { message: '...' } for validators.<name>.
-    // Convert them to validator-name string so Formly can resolve registered validators.
-    return name || undefined;
   }
 
   private async upsertMany(items: FormCatalogItem[], replaceScope?: FormCatalogRefreshOptions): Promise<void> {
@@ -804,7 +719,7 @@ export class FormCatalogService {
       title: doc.title,
       description: doc.description,
       projectId: doc.projectId,
-      formlyFields: this.sanitizeFormlyFields(Array.isArray(doc.formlyFields) ? doc.formlyFields : []),
+      formlyFields: Array.isArray(doc.formlyFields) ? doc.formlyFields : [],
       updatedAt: doc.updatedAt,
       sourceHash: doc.sourceHash,
       publicUrl: doc.publicUrl,

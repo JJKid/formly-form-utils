@@ -24,3 +24,6 @@ export interface CapturePermission {
 export function destinationKey(apiBaseUrl:string,consumerAppId:string):string {
   return encodeURIComponent(JSON.stringify([apiBaseUrl,consumerAppId]));
 }
+
+export { normalizeSurveyResponseRecord, serializeFormlyResponses } from './responses';
+export * from './pending-answers';

@@ -40,7 +40,7 @@ const {definition, accessSession} = await catalogService.loadFormDefinitionWithA
 Entregar definition.formlyFields al visor mediante fields. Conservar la sesión junto a la definición de esa captura. Al recibir submitForm ejecutar lo siguiente.
 
 ```ts
-const result = await answersService.submit(id, model, accessSession);
+const result = await answersService.submit(id, model, accessSession, definition.formlyFields);
 const delivery$ = answersService.deliveryFor(result.localId);
 ```
 

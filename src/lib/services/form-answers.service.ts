@@ -1,3 +1,4 @@
+import { serializeFormlyResponses } from 'formly-form-utils/core';
 import {pouchStorage} from './pouch-storage';
 import {openDocuments,type Documents,type Stored,type Receipt} from './documents';
 import { Injectable, OnDestroy } from '@angular/core';
@@ -144,8 +145,8 @@ export class FormAnswersService implements OnDestroy {
     }), distinctUntilChanged());
   }
 
-  async submit(formId:string,payload:unknown,permission:import('formly-form-utils/core').CapturePermission){
-    return this.addPublicFormAnswersFromFormly(formId,payload,[],permission);
+  async submit(formId:string,payload:unknown,permission:import('formly-form-utils/core').CapturePermission, fields: FormlyFieldConfig[] = []){
+    return this.addPublicFormAnswersFromFormly(formId,payload,fields,permission);
   }
 
   async addPublicFormAnswersFromFormly(
@@ -160,7 +161,7 @@ export class FormAnswersService implements OnDestroy {
     },
   ): Promise<PublicAnswerSubmitResult> {
     // An empty value is missing, not a platform-specific negative answer.
-    const normalizedPayload = this.asRecord(payload);
+    const normalizedPayload = serializeFormlyResponses(this.asRecord(payload), fields);
     return this.persistPublicFormAnswers({
       formId: formIdentifier,
       formFilename: formIdentifier,

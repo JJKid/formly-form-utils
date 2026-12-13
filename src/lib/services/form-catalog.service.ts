@@ -1,8 +1,10 @@
+import {pouchStorage} from './pouch-storage';
+import {openDocuments,type Documents,type Stored,type Receipt} from './documents';
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { FormlyFieldConfig } from '@ngx-formly/core';
 import { BehaviorSubject, firstValueFrom } from 'rxjs';
-import type PouchDB from 'pouchdb';
+
 import {
   FormCatalogItem,
   FormCatalogRefreshOptions,
@@ -77,7 +79,7 @@ interface FormsResponse {
   providedIn: 'root',
 })
 export class FormCatalogService {
-  private localPouchDB: PouchDB.Database<CatalogDocument> | null = null;
+  private localPouchDB: Documents<CatalogDocument> | null = null;
   private localCatalogDbName: string | null = null;
   private formsBaseUrl: string | null = null;
   private initPromise: Promise<void> | null = null;
@@ -117,7 +119,7 @@ export class FormCatalogService {
   }
 
   async getById(id: string): Promise<FormCatalogItem | null> {
-    if (!(await this.localCatalogDbExists())) {
+    if (!this.localCatalogDbName) {
       return null;
     }
 
@@ -137,17 +139,16 @@ export class FormCatalogService {
   }
 
   async listByProject(projectId?: string): Promise<FormCatalogItem[]> {
-    if (!(await this.localCatalogDbExists())) {
+    if (!this.localCatalogDbName) {
       return [];
     }
 
     try {
       const result = await this.withPouchRetry(
-        (localPouchDB) => localPouchDB.allDocs({ include_docs: true }),
+        (localPouchDB) => localPouchDB.list(),
       );
-      const docs = result.rows
-        .map((row) => row.doc)
-        .filter((doc): doc is PouchDB.Core.ExistingDocument<CatalogDoc> => !!doc && doc.type === 'questionnaire');
+      const docs = result
+        .filter((doc): doc is Stored<CatalogDoc> => !!doc && doc.type === 'questionnaire');
 
       const filtered = projectId
         ? docs.filter((doc) => this.normalizeComparable(doc.projectId) === this.normalizeComparable(projectId))
@@ -216,8 +217,9 @@ export class FormCatalogService {
       params = params.set('projectId', options.projectId);
     }
 
+    const managed=this.configService.getBffConfig()?.serverManagedCatalog;
     let catalogAccessToken = '';
-    if (!publicFormAccessToken) {
+    if (!publicFormAccessToken && !managed) {
       try {
         catalogAccessToken = await this.publicCatalogAccessService.getCatalogAccessToken();
       } catch (error) {
@@ -231,7 +233,7 @@ export class FormCatalogService {
       }
     }
 
-    if (!publicFormAccessToken && !catalogAccessToken) {
+    if (!managed && !publicFormAccessToken && !catalogAccessToken) {
       this.pushSyncState({
         status: 'error',
         lastSyncAt: this.syncStateSubject.value.lastSyncAt,
@@ -244,7 +246,7 @@ export class FormCatalogService {
     // Configuration can change while the manifest or permission is loading.
     // Never send the new destination's credential to this instance's old URL.
     this.assertRuntimeContext();
-    const headers = publicFormAccessToken
+    const headers:Record<string,string> = managed && !publicFormAccessToken ? {} : publicFormAccessToken
       ? { Authorization: `Bearer ${publicFormAccessToken}` }
       : { Authorization: `Bearer ${catalogAccessToken}` };
 
@@ -676,8 +678,8 @@ export class FormCatalogService {
       // Keep other projects and executable offline definitions untouched.
       if (replaceScope) {
         const retainedIds = new Set(docs.map(doc => doc._id));
-        const existing = await localPouchDB.allDocs({ include_docs: true });
-        for (const { doc } of existing.rows) {
+        const existing = await localPouchDB.list();
+        for (const doc of existing) {
           if (doc?.type === 'questionnaire' && !retainedIds.has(doc._id)
             && this.matchesProjectFilter(doc.projectId, replaceScope.projectId)
             && this.matchesFormIdFilter(doc.formId, replaceScope.formId)) {
@@ -686,15 +688,12 @@ export class FormCatalogService {
         }
       }
       if (!docs.length) return;
-      const results = await localPouchDB.bulkDocs(docs);
-      if (results.some((result) => 'error' in result && result.error)) {
-        throw new Error('Some catalog records could not be stored locally.');
-      }
+      await localPouchDB.saveChanges(docs);
     });
   }
 
   private async listFromCache(options: FormCatalogRefreshOptions): Promise<FormCatalogItem[]> {
-    if (!(await this.localCatalogDbExists())) {
+    if (!this.localCatalogDbName) {
       return [];
     }
 
@@ -717,14 +716,14 @@ export class FormCatalogService {
 
     if (!this.initPromise) {
       this.initPromise = (async () => {
-        const { default: PouchDBConstructor } = await import('pouchdb');
-        this.localPouchDB = new PouchDBConstructor<CatalogDocument>(this.localCatalogDbName!);
+        const storage=this.configService.getPouchDBConfig()?.adapter ?? pouchStorage;
+        this.localPouchDB = await openDocuments<CatalogDocument>(storage,this.localCatalogDbName!);
       })().finally(() => { this.initPromise = null; });
     }
     await this.initPromise;
   }
 
-  private async getLocalPouchDB(): Promise<PouchDB.Database<CatalogDocument> | null> {
+  private async getLocalPouchDB(): Promise<Documents<CatalogDocument> | null> {
     try {
       await this.ensurePouchDB();
       return this.localPouchDB;
@@ -734,7 +733,7 @@ export class FormCatalogService {
     }
   }
 
-  private async withPouchRetry<T>(operation: (localPouchDB: PouchDB.Database<CatalogDocument>) => Promise<T>): Promise<T> {
+  private async withPouchRetry<T>(operation: (localPouchDB: Documents<CatalogDocument>) => Promise<T>): Promise<T> {
     const localPouchDB = await this.getLocalPouchDB();
     if (!localPouchDB) {
       throw new Error('PouchDB not initialized.');
@@ -835,31 +834,6 @@ export class FormCatalogService {
     return pathTemplate.includes(':id')
       ? pathTemplate.replace(':id', encodeURIComponent(formId))
       : `${pathTemplate.replace(/\/+$/, '')}/${encodeURIComponent(formId)}`;
-  }
-
-  private async localCatalogDbExists(): Promise<boolean> {
-    this.assertRuntimeContext();
-    if (this.localPouchDB) {
-      return true;
-    }
-    if (!this.localCatalogDbName) {
-      return false;
-    }
-    if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') {
-      // If database enumeration is unavailable, preserve previous behavior.
-      return true;
-    }
-
-    try {
-      const databases = await indexedDB.databases();
-      const pouchName = `pouch_${this.localCatalogDbName}`;
-      return databases.some((db) => {
-        const name = `${db?.name ?? ''}`;
-        return name === this.localCatalogDbName || name === pouchName;
-      });
-    } catch {
-      return true;
-    }
   }
 
   private isBrowserOnline(): boolean {

@@ -12,3 +12,5 @@ export * from './interfaces/form.interface';
 export * from './interfaces/form-catalog.interface';
 export * from './interfaces/public-form-access.interface';
 export * from './formly-utils.module';
+
+export * from './services/pouch-storage';

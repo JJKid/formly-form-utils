@@ -1,3 +1,4 @@
+import {FormAnswersService} from './services/form-answers.service';
 import { CommonModule } from '@angular/common';
 import { ModuleWithProviders, NgModule } from '@angular/core';
 import { FormlyRuntimeConfig } from './tokens/formly-runtime-config.interface';
@@ -8,6 +9,8 @@ import { FORMLY_AUTH_ADAPTER, FORMLY_RUNTIME_CONFIG } from './tokens/formly-runt
   providers: [],
 })
 export class FormlyUtilsModule {
+  constructor(_outbox:FormAnswersService) {}
+
   static forRoot(config: FormlyRuntimeConfig): ModuleWithProviders<FormlyUtilsModule> {
     return {
       ngModule: FormlyUtilsModule,

@@ -28,7 +28,7 @@ export class ConfigService {
   }
 
   getPouchDBConfig(): PouchDBConfig | undefined {
-    return this.runtimeConfig.pouchDB;
+    return this.runtimeConfig.storage ?? this.runtimeConfig.pouchDB;
   }
 
   getBffConfig(): FormlyBffConfig | undefined {

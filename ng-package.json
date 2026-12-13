@@ -4,5 +4,12 @@
   "lib": {
     "entryFile": "src/lib/public-api.ts"
   },
-  "assets": ["README.es.md"]
+  "assets": [
+    "README.es.md",
+    "server/index.cjs",
+    "server/index.d.cts"
+  ],
+  "allowedNonPeerDependencies": [
+    "@types/pouchdb"
+  ]
 }

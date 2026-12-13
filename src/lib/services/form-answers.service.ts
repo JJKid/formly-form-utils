@@ -1,7 +1,9 @@
+import {pouchStorage} from './pouch-storage';
+import {openDocuments,type Documents,type Stored,type Receipt} from './documents';
 import { Injectable, OnDestroy } from '@angular/core';
 import { FormlyFieldConfig } from '@ngx-formly/core';
-import { BehaviorSubject } from 'rxjs';
-import type PouchDB from 'pouchdb';
+import { BehaviorSubject, distinctUntilChanged, switchMap } from 'rxjs';
+
 import { ConfigService } from './config.service';
 import { PublicRuntimeEndpointsService } from './public-runtime-endpoints.service';
 import { FormlyRuntimeLoggerService } from './formly-runtime-logger.service';
@@ -79,7 +81,7 @@ export class FormAnswersService implements OnDestroy {
     void this.flushPendingAnswers().catch(error => this.logger.error('Answer sync failed.', { error }, 'FormAnswers'));
   };
   private readonly offlineListener = () => this.pushSyncState({ online: false, status: 'paused', message: 'Offline mode. Answers stay local.' });
-  private localPouchDB: PouchDB.Database<StoredPublicFormAnswers> | null = null;
+  private localPouchDB: Documents<StoredPublicFormAnswers> | null = null;
   private initPromise: Promise<void> | null = null;
   private storageContext?: PublicRuntimeContext;
   private flushPromise: Promise<void> | null = null;
@@ -99,6 +101,10 @@ export class FormAnswersService implements OnDestroy {
     private readonly publicFormAccess: PublicFormAccessService,
   ) {
     this.bindConnectivityListeners();
+    if(typeof window!=='undefined')this.retryTimer=setInterval(()=>{
+      if(this.isBrowserOnline() && this.syncStateSubject.value.status==='error')
+        void this.flushPendingAnswers().catch(error=>this.logger.warn('Retry pending',error));
+    },30000);
     void this.ensurePouchDB().then(() => this.flushPendingAnswers()).catch((error) => {
       this.logger.error('Form answers storage initialization failed.', { error }, 'FormAnswers');
       this.pushSyncState({
@@ -126,6 +132,20 @@ export class FormAnswersService implements OnDestroy {
       responseSubmissionExpiresAt: options?.responseSubmissionExpiresAt,
       accessSource: options?.accessSource,
     });
+  }
+
+  /** Observe the durable receipt, never infer success from the connectivity flag. */
+  deliveryFor(localId:string) {
+    return this.syncState$.pipe(switchMap(async () => {
+      const database=await this.getLocalPouchDB();
+      const document=await database.get(localId);
+      this.assertDestination(document);
+      return this.captureResult(document).delivery;
+    }), distinctUntilChanged());
+  }
+
+  async submit(formId:string,payload:unknown,permission:import('formly-form-utils/core').CapturePermission){
+    return this.addPublicFormAnswersFromFormly(formId,payload,[],permission);
   }
 
   async addPublicFormAnswersFromFormly(
@@ -182,6 +202,7 @@ export class FormAnswersService implements OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    clearInterval(this.retryTimer);
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', this.onlineListener);
       window.removeEventListener('offline', this.offlineListener);
@@ -232,7 +253,7 @@ export class FormAnswersService implements OnDestroy {
       submissionAccessKey: captureId ?? undefined,
     };
 
-    let result: PouchDB.Core.Response;
+    let result: Receipt;
     try {
       result = await localPouchDB.put(document);
     } catch (error: any) {
@@ -297,10 +318,9 @@ export class FormAnswersService implements OnDestroy {
    */
   private async doFlushPendingAnswers(): Promise<void> {
     const localPouchDB = await this.getLocalPouchDB();
-    const allDocs = await localPouchDB.allDocs({ include_docs: true });
+    const allDocs = await localPouchDB.list();
     const compactedReceipts: string[] = [];
-    for (const row of allDocs.rows) {
-      const doc = row.doc;
+    for (const doc of allDocs) {
       const syncedAt = typeof doc?.syncedAt === 'string' ? Date.parse(doc.syncedAt) : NaN;
       if (doc?.type === 'public-form-answer' && doc.syncStatus === 'synced' && doc.storedId
         && doc.destination && publicRuntimeContextKey(doc.destination) === publicRuntimeContextKey(this.storageContext!)
@@ -431,7 +451,7 @@ export class FormAnswersService implements OnDestroy {
   }
 
   private async ensureValidSubmissionAccess(
-    localPouchDB: PouchDB.Database<StoredPublicFormAnswers>,
+    localPouchDB: Documents<StoredPublicFormAnswers>,
     pendingDocs: StoredPublicFormAnswers[],
   ): Promise<StoredPublicFormAnswers[]> {
     const first = pendingDocs[0];
@@ -483,8 +503,8 @@ export class FormAnswersService implements OnDestroy {
 
     if (!this.initPromise) {
       this.initPromise = (async () => {
-        const { default: PouchDBConstructor } = await import('pouchdb');
-        this.localPouchDB = new PouchDBConstructor<StoredPublicFormAnswers>(`${pouchDBConfig.localAnswersStoreName}:${publicRuntimeContextKey(this.storageContext!)}`);
+        const storage=this.configService.getPouchDBConfig()?.adapter ?? pouchStorage;
+        this.localPouchDB = await openDocuments<StoredPublicFormAnswers>(storage,`${pouchDBConfig.localAnswersStoreName}:${publicRuntimeContextKey(this.storageContext!)}`);
       })().finally(() => { this.initPromise = null; });
     }
 
@@ -492,7 +512,7 @@ export class FormAnswersService implements OnDestroy {
     this.assertCurrentContext();
   }
 
-  private async getLocalPouchDB(): Promise<PouchDB.Database<StoredPublicFormAnswers>> {
+  private async getLocalPouchDB(): Promise<Documents<StoredPublicFormAnswers>> {
     await this.ensurePouchDB();
     if (!this.localPouchDB) {
       throw new Error('PouchDB not initialized.');
@@ -500,15 +520,14 @@ export class FormAnswersService implements OnDestroy {
     return this.localPouchDB;
   }
 
-  private async listPendingDocuments(localPouchDB: PouchDB.Database<StoredPublicFormAnswers>): Promise<StoredPublicFormAnswers[]> {
-    const result = await localPouchDB.allDocs({ include_docs: true });
-    return result.rows
-      .map((row) => row.doc)
-      .filter((doc): doc is PouchDB.Core.ExistingDocument<StoredPublicFormAnswers> => !!doc && doc.type === 'public-form-answer')
+  private async listPendingDocuments(localPouchDB: Documents<StoredPublicFormAnswers>): Promise<StoredPublicFormAnswers[]> {
+    const result = await localPouchDB.list();
+    return result
+      .filter((doc): doc is Stored<StoredPublicFormAnswers> => !!doc && doc.type === 'public-form-answer')
       .filter((doc) => doc.syncStatus !== 'synced');
   }
 
-  private async markDocumentSynced(localPouchDB: PouchDB.Database<StoredPublicFormAnswers>, doc: StoredPublicFormAnswers, storedId: string | null): Promise<void> {
+  private async markDocumentSynced(localPouchDB: Documents<StoredPublicFormAnswers>, doc: StoredPublicFormAnswers, storedId: string | null): Promise<void> {
     const current = await localPouchDB.get(doc._id);
     await localPouchDB.put({
       ...current,
@@ -520,7 +539,7 @@ export class FormAnswersService implements OnDestroy {
     });
   }
 
-  private async markDocumentError(localPouchDB: PouchDB.Database<StoredPublicFormAnswers>, doc: StoredPublicFormAnswers, message: string): Promise<void> {
+  private async markDocumentError(localPouchDB: Documents<StoredPublicFormAnswers>, doc: StoredPublicFormAnswers, message: string): Promise<void> {
     const current = await localPouchDB.get(doc._id);
     if (current.syncStatus === 'synced') return;
     await localPouchDB.put({
@@ -573,6 +592,7 @@ export class FormAnswersService implements OnDestroy {
     }
   }
 
+  private retryTimer?:ReturnType<typeof setInterval>;
   private bindConnectivityListeners(): void {
     if (typeof window === 'undefined') {
       return;
@@ -658,11 +678,11 @@ export class FormAnswersService implements OnDestroy {
     };
   }
 
-  private async findCaptureDocument(database: PouchDB.Database<StoredPublicFormAnswers>, id: string): Promise<StoredPublicFormAnswers | null> {
+  private async findCaptureDocument(database: Documents<StoredPublicFormAnswers>, id: string): Promise<StoredPublicFormAnswers | null> {
     try { return await database.get(id); }
     catch (error: any) { if (error?.status !== 404) throw error; }
-    const result = await database.allDocs({ include_docs: true });
-    const matches = result.rows.map(row => row.doc).filter((doc): doc is PouchDB.Core.ExistingDocument<StoredPublicFormAnswers> =>
+    const result = await database.list();
+    const matches = result.filter((doc): doc is Stored<StoredPublicFormAnswers> =>
       !!doc && doc.type === 'public-form-answer' && doc.submissionAccessKey === id);
     if (matches.length > 1) throw new Error('More than one saved capture uses this permission. Verify the existing receipts before creating another response.');
     return matches[0] ?? null;

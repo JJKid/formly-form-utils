@@ -65,7 +65,7 @@ export class PublicFormAccessService {
   async openCatalogForm(formId: string, expectedPublicationVersionId?: string): Promise<PublicFormAccessSession> {
     const context = publicRuntimeContextKey(getPublicRuntimeContext(this.configService));
     const apiBaseUrl = this.requireApiBaseUrl();
-    const catalogAccessToken = await this.publicCatalogAccessService.getCatalogAccessToken();
+    const catalogAccessToken = this.configService.getBffConfig()?.serverManagedCatalog ? null : await this.publicCatalogAccessService.getCatalogAccessToken();
     const endpoints = await this.endpointsService.getEndpoints();
     this.assertContext(context);
 
@@ -77,9 +77,7 @@ export class PublicFormAccessService {
       endpoint,
       {},
       {
-        headers: {
-          Authorization: `Bearer ${catalogAccessToken}`,
-        },
+        headers: catalogAccessToken ? {Authorization: `Bearer ${catalogAccessToken}`} : undefined,
       },
     ));
 

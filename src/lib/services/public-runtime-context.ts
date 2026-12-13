@@ -1,3 +1,4 @@
+import {destinationKey} from 'formly-form-utils/core';
 import type { ConfigService } from './config.service';
 
 export interface PublicRuntimeContext {
@@ -15,5 +16,5 @@ export function getPublicRuntimeContext(config: Pick<ConfigService, 'getApiBaseU
 }
 
 export function publicRuntimeContextKey(context: PublicRuntimeContext): string {
-  return encodeURIComponent(JSON.stringify([context.apiBaseUrl, context.consumerAppId]));
+  return destinationKey(context.apiBaseUrl,context.consumerAppId);
 }

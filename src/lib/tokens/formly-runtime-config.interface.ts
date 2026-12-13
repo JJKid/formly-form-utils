@@ -7,7 +7,9 @@ export interface FormlyRuntimeLogger {
   debug?: (...args: unknown[]) => void;
 }
 
-export interface PouchDBConfig {
+export type PouchDBConfig = StorageConfig;
+export interface StorageConfig {
+  adapter?:import('formly-form-utils/core').StorageAdapter;
   localAnswersStoreName: string;
   localFormsCatalogStoreName: string;
 }
@@ -28,6 +30,8 @@ export interface FormlyPublicRuntimeManifest {
 
 export interface FormlyBffConfig {
   apiBaseUrl: string;
+  /** The backend attaches credentials. Never send the bootstrap token in this mode. */
+  serverManagedCatalog?:boolean;
   catalogBootstrapToken?: string;
   consumerAppId?: string;
   publicRuntimeManifestPath?: string;
@@ -47,6 +51,8 @@ export interface FormlyAuthAdapter {
 }
 
 export interface FormlyRuntimeConfig {
+  storage?: StorageConfig;
+  /** @deprecated Use storage. */
   pouchDB?: PouchDBConfig;
   bff?: FormlyBffConfig;
   auth?: FormlyAuthAdapter;

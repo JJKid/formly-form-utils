@@ -64,7 +64,10 @@ describe('Executable offline forms', () => {
         return values.map(value => ({ ok: true, id: value._id, rev: '1-test' }));
       }),
     };
-    (service as unknown as { localPouchDB: unknown }).localPouchDB = database;
+    (service as unknown as { localPouchDB: unknown }).localPouchDB = {
+      get:database.get,put:database.put,saveChanges:database.bulkDocs,
+      list:async ()=>(await database.allDocs({include_docs:true})).rows.map((row:{doc:unknown})=>row.doc),
+    };
     spyOn(service, 'fetchCatalog').and.resolveTo([{ id: definition.formId, title: 'Survey', projectId: 'project-example',
       formlyFields: [], updatedAt: '2026-01-01T00:00:00Z', sourceHash: 'metadata-only' }]);
     spyOn(access, 'fetchFormDefinition').and.resolveTo(definition);
@@ -183,7 +186,11 @@ describe('Executable offline forms', () => {
       await storage.upsertMany([item]);
       expect(JSON.parse(JSON.stringify(await service.listByProject()))).toEqual([item]);
       expect(JSON.parse(JSON.stringify(await service.getById(item.id)))).toEqual(item);
-    } finally { await realDatabase.destroy(); }
+    } finally {
+      await realDatabase.close();
+      const {default:Database}=await import('pouchdb');
+      await new Database(String(storage.localCatalogDbName)).destroy();
+    }
   });
 
   it('reconciles an empty successful listing only inside its requested project', async () => {

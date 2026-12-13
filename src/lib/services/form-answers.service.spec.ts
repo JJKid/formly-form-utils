@@ -6,7 +6,11 @@ import { PublicRuntimeEndpointsService } from './public-runtime-endpoints.servic
 import { FormlyRuntimeLoggerService } from './formly-runtime-logger.service';
 import { PublicFormAccessService } from './public-form-access.service';
 
+import { publicRuntimeContextKey } from './public-runtime-context';
+
 class MemoryPouchDB {
+  async list(){return this.dump();}
+  async close(){}
   private readonly docs = new Map<string, any>();
   private readonly revisions = new Map<string, number>();
 
@@ -257,7 +261,11 @@ describe('FormAnswersService', () => {
       const result = await service.addPublicFormAnswersFromFormly('form-example', payload);
       expect((await realDatabase.get<{ formAnswers: unknown }>(result.localId)).formAnswers).toEqual(payload);
       expect(result.delivery).toBe('stored-local');
-    } finally { await realDatabase.destroy(); }
+     } finally {
+      await realDatabase.close();
+      const {default:Database}=await import('pouchdb');
+      await new Database(String(databaseName)+':'+publicRuntimeContextKey({apiBaseUrl:'',consumerAppId:'test-consumer'})).destroy();
+    }
   });
 
   it('removes exactly its connectivity listeners when destroyed', async () => {
@@ -584,7 +592,10 @@ describe('FormAnswersService', () => {
     const { default: PouchDBConstructor } = await import('pouchdb');
     const database = new PouchDBConstructor(`retention-independent-${crypto.randomUUID()}`);
     const { service } = createService();
-    (service as any).localPouchDB = database;
+    (service as any).localPouchDB = {
+      list: async () => (await database.allDocs({include_docs:true})).rows.map(row=>row.doc),
+      get: database.get.bind(database),put: database.put.bind(database),compact:()=>database.compact()
+    };
     (service as any).isBrowserOnline = () => false;
     try {
       const original = await database.put({ _id: 'synthetic-confirmed', type: 'public-form-answer',
@@ -610,7 +621,10 @@ describe('FormAnswersService', () => {
     const { default: PouchDBConstructor } = await import('pouchdb');
     const database = new PouchDBConstructor(`retention-retry-independent-${crypto.randomUUID()}`);
     const { service } = createService();
-    (service as any).localPouchDB = database;
+    (service as any).localPouchDB = {
+      list: async () => (await database.allDocs({include_docs:true})).rows.map(row=>row.doc),
+      get: database.get.bind(database),put: database.put.bind(database),compact:()=>database.compact()
+    };
     (service as any).isBrowserOnline = () => false;
     try {
       const original = await database.put({ _id: 'synthetic-confirmed', type: 'public-form-answer',
@@ -655,8 +669,13 @@ describe('FormAnswersService', () => {
         (service as any).localPouchDB = null;
         (service as any).configService.getPouchDBConfig = () => ({ localAnswersStoreName: baseName });
         const database = await (service as any).getLocalPouchDB() as PouchDB.Database;
-        opened.push(database);
-        expect((await database.allDocs()).rows.length).toBe(0);
+        const destination=publicRuntimeContextKey({apiBaseUrl,consumerAppId:'test-consumer'});
+        expect(await (database as any).list()).toEqual([]);
+        await database.put({_id:'probe',destination});
+        await database.close();
+        const raw=new PouchDBConstructor(baseName+':'+destination);
+        opened.push(raw);
+        expect((await raw.get<{destination:string}>('probe')).destination).toBe(destination);
       }
       expect((await opened[0].info()).db_name).not.toBe((await opened[1].info()).db_name);
       expect((await legacy.get<any>('legacy-pending')).formAnswers).toEqual({ Q: 'keep' });

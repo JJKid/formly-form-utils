@@ -16,6 +16,7 @@ describe('PublicFormAccessService', () => {
 
   beforeEach(() => {
     configService = jasmine.createSpyObj<ConfigService>('ConfigService', [
+      'getBffConfig',
       'getApiBaseUrl',
       'getConsumerAppId',
       'getPublicFormAccessSessionStorageMode',

@@ -2,6 +2,7 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    "paths": { "formly-form-utils/core": ["./core/index.ts"] },
     "outDir": "./out-tsc/spec",
     "types": [
       "jasmine"

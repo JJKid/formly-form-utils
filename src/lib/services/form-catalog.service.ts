@@ -734,6 +734,7 @@ export class FormCatalogService {
   }
 
   private async withPouchRetry<T>(operation: (localPouchDB: Documents<CatalogDocument>) => Promise<T>): Promise<T> {
+    this.assertRuntimeContext();
     const localPouchDB = await this.getLocalPouchDB();
     if (!localPouchDB) {
       throw new Error('PouchDB not initialized.');

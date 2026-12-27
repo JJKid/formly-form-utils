@@ -9,8 +9,8 @@ Biblioteca Angular con operaciones compartidas para obtener publicaciones, solic
 | Paquete | Version compatible |
 | --- | --- |
 | formly-form-utils | 2.0.0 |
-| Angular | ^20.3.31 |
-| @ngx-formly/core | ^7.1.0 |
+| Angular | ^20.3.31 / ^22.3.2 |
+| @ngx-formly/core | ^7.1.0 / ^11.2.0 |
 | RxJS | ~7.8.0 |
 | TypeScript del proyecto | 5.9.3 |
 | zone.js | ~0.15.1 |
